@@ -1,73 +1,17 @@
-# HADC Companion 0.2.0
+# Drift och utgivning av Companion 0.5.6
 
-HADC Companion provides two narrowly scoped capabilities for Home Assistant Deployment Center:
+## Uppgradering
 
-1. **Read-only configuration evidence** from the mounted Home Assistant configuration.
-2. **Protected checkpoint operations** through Home Assistant Supervisor's documented backup API using the dedicated `backup` role.
+Kandidaten får inte installeras före godkända publiceringskontroller. Kontrollera aktuell version, förråd, slug, parningsstatus och certifikatets SHA-256. Skapa skyddad backup inklusive appdata och bevara återställningsnyckeln separat. Behåll appens slug och skyddsläge. Avinstallera inte appen före uppgradering.
 
-It does not expose a generic Supervisor proxy.
+Efter uppgradering: kontrollera appens startstatus och logg, version, certifikatpin, bibehållen parning och inventering via Desktop. Kontrollera målproben först genom giltig HTTPS till Home Assistant. Aktivera målprobe och beständigt installationsankare separat i appinställningarna. Äldre HTTP-historik saknar därmed fortfarande retroaktivt målbevis. En ny verifierad profil kan skapas efter uttryckligt godkännande. Bevara historiken separat.
 
-## Evidence
+**Skrivning är inte en del av denna kandidats praktiska acceptans.** Lämna `enable_file_checkpoint: false`, `file_writer_enrollment: ""` och `approved_source_ids: []` tills särskild kvalificering. Den avgränsade scalar-filadaptern rapporteras som `scalar_revision_v1`. Endast uttryckligen stödda operationer kan behandlas; lokal registrering krävs.
 
-The read-only scanner derives:
-- file metadata and SHA-256 for analyzed non-secret files,
-- static `!include` / `!include_dir_*` relationships,
-- entity-ID candidates with source file and line,
-- static versus potentially dynamic Jinja observations,
-- custom integration manifest metadata,
-- coverage status and scan issues.
+Appen har en skrivbar konfigurationsmontering men kräver en verifierad Supervisor-montering samt separata verkställda AppArmor-profiler. Läsprocessen får inte skriva HA-konfiguration eller läsa brokerns journal. Broker får inte läsa identitetsankaret eller TLS-nyckeln. Ändra inte skyddsläge eller profil vid startfel. Appens privata data och backupnycklar hanteras som känsliga uppgifter. Publicera aldrig data från `/data` eller Home Assistants konfiguration.
 
-It deliberately does not read `secrets.yaml` values or `.storage`.
+## Utgivning
 
-## Pairing
+Kör `python3 tools/publication_guard.py` från förrådets rot. GitHub Actions validerar källkod, båda arkitekturerna och kernelisolering i en disponibel CI-miljö. Normal Supervisor-installation är ett separat acceptansprov; CI är inte HAOS. Publiceringsflödet är manuellt och kräver godkänd validering av samma commit. Installera aldrig en version innan publiceringsflödet har verifierat ett anonymt manifest för AMD64 och ARM64.
 
-At App start a six-digit pairing code is written to the App log for the configured pairing window. A successful pairing returns a random bearer token once and invalidates the code. Companion stores only the token SHA-256 hash. Re-pairing rotates the old token.
-
-The existing pairing state and persistent TLS identity remain under `/data`, so upgrading from 0.1.3 does not intentionally require re-pairing.
-
-## Backup/checkpoint boundary
-
-Companion requests:
-
-- `hassio_api: true`
-- `hassio_role: backup`
-
-It does **not** request `homeassistant_api`, Docker API, host networking, privileged capabilities or full host access.
-
-The HADC API intentionally exposes only:
-- listing backup metadata,
-- reading one backup's metadata,
-- creating a full protected checkpoint,
-- streaming one backup file to an authenticated Desktop client.
-
-Restore and delete are not exposed by Companion 0.2.0.
-
-A checkpoint created by HADC is:
-- full,
-- compressed,
-- stored in Supervisor local backup storage,
-- database-inclusive,
-- password protected,
-- synchronous: success is returned only after Supervisor has created the backup.
-
-The password is supplied by Desktop over the TLS-pinned Companion connection. Companion does not persist it.
-
-## API
-
-Existing protocol v1 endpoints:
-- `GET /health`
-- `POST /api/v1/pair`
-- `GET /api/v1/info`
-- `GET /api/v1/inventory`
-- `GET /api/v1/coverage`
-- `POST /api/v1/scan`
-
-Checkpoint capability:
-- `GET /api/v1/backups`
-- `GET /api/v1/backups/{slug}/info`
-- `GET /api/v1/backups/{slug}/download`
-- `POST /api/v1/checkpoints`
-
-Port **18091/tcp**, HTTPS.
-
-Protocol remains **v1** and persistent data schema remains **v1**. Desktop discovers checkpoint support through `capabilities.backup_checkpoint_v1` in `/api/v1/info`.
+[Officiell appkonfiguration](https://contributors.home-assistant.io/apps/reference/configuration/) · [AppArmor och skyddsläge](https://contributors.home-assistant.io/apps/guides/security/)
