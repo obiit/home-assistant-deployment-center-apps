@@ -1,43 +1,23 @@
 name: Validate HADC Companion
-
 on:
   pull_request:
   push:
-    branches-ignore:
-      - main
+    branches: [main]
   workflow_dispatch:
-
+  workflow_call:
 permissions:
   contents: read
-
 jobs:
-  unit-tests:
+  review:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Python syntax
-        run: python3 -m compileall -q hadc_companion/hadc_companion hadc_companion/tests
-      - name: Unit tests
-        env:
-          PYTHONPATH: hadc_companion
-        run: python3 -m unittest discover -s hadc_companion/tests -v
-      - name: Repository contract
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -f repository.yaml
-          grep -q 'image: "ghcr.io/obiit/hadc-companion"' hadc_companion/config.yaml
-          grep -q 'read_only: true' hadc_companion/config.yaml
-          grep -Fxq 'hassio_api: true' hadc_companion/config.yaml
-          grep -Fxq 'hassio_role: backup' hadc_companion/config.yaml
-          ! grep -Fxq 'homeassistant_api: true' hadc_companion/config.yaml
-          ! grep -q '^ARG BUILD_FROM' hadc_companion/Dockerfile
-
-  native-container:
-    needs: unit-tests
-    timeout-minutes: 20
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - run: python3 tools/publication_guard.py
+      - run: python3 -B tools/test_publication_guard.py
+  native:
+    needs: review
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -50,146 +30,101 @@ jobs:
             platform: linux/arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Build native image
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - name: Native build with declared Python dependencies
         shell: bash
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version: "\(.*\)"/\1/p' hadc_companion/config.yaml)"
-          test -n "$version"
-          echo "$version" > .ci-version
-          docker build --pull --platform "${{ matrix.platform }}"             --build-arg BUILD_VERSION="$version"             --build-arg BUILD_ARCH="${{ matrix.arch }}"             --tag "hadc-companion:validate-${{ matrix.arch }}" hadc_companion
-      - name: Runtime smoke test
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          docker build --pull --platform '${{ matrix.platform }}' --build-arg BUILD_VERSION="$version" --build-arg BUILD_ARCH='${{ matrix.arch }}' -t hadc-ci hadc_companion
+          echo "EXPECTED_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Complete unit suite in native image Python environment
+        run: |
+          docker run --rm --network none --entrypoint python3 --workdir /review -v "$PWD:/review:ro" -e PYTHONPATH=/review/hadc_companion:/opt/hadc-companion/vendor hadc-ci -m unittest discover -s /review/hadc_companion/tests -v
+      - name: Verify installed code and read-only startup
         shell: bash
         run: |
           set -euo pipefail
+          docker run --rm --network none --entrypoint python3 -v "$PWD:/review:ro" hadc-ci -c 'from pathlib import Path; a=Path("/review/hadc_companion/hadc_companion"); b=Path("/opt/hadc-companion/hadc_companion"); x={p.relative_to(a):p.read_bytes() for p in a.rglob("*") if p.is_file()}; y={p.relative_to(b):p.read_bytes() for p in b.rglob("*") if p.is_file()}; assert x==y'
           mkdir -p .ci/homeassistant .ci/data
-          printf '%s\n' "template:" "  - sensor:" "      - name: CI" "        state: \"{{ states('sensor.ci_temperature') }}\"" > .ci/homeassistant/configuration.yaml
-          docker run -d --name hadc-companion-validate -p 18091:18091             -v "$PWD/.ci/homeassistant:/homeassistant:ro"             -v "$PWD/.ci/data:/data" "hadc-companion:validate-${{ matrix.arch }}"
-          cleanup() { docker logs hadc-companion-validate || true; docker rm -f hadc-companion-validate >/dev/null 2>&1 || true; }
-          trap cleanup EXIT
-          ok=0
-          for attempt in $(seq 1 40); do
-            if curl --fail --silent --show-error --insecure https://127.0.0.1:18091/health > .ci/health.json; then ok=1; break; fi
+          sudo chown 0:0 .ci/data
+          sudo chmod 0700 .ci/data
+          printf '%s\n' 'template: []' > .ci/homeassistant/configuration.yaml
+          docker run -d --name hadc-ci -p 127.0.0.1:18091:18091 -v "$PWD/.ci/homeassistant:/homeassistant:ro" -v "$PWD/.ci/data:/data" hadc-ci
+          trap 'docker logs hadc-ci; docker rm -f hadc-ci' EXIT
+          ready=0
+          for i in $(seq 1 40); do
+            if curl -fkSs https://127.0.0.1:18091/health > .ci/health.json; then ready=1; break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' hadc-ci)" != true ]; then break; fi
             sleep 1
           done
-          test "$ok" = "1"
-          EXPECTED_VERSION="$(cat .ci-version)" python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          h=json.loads(Path(".ci/health.json").read_text())
-          assert h["status"]=="healthy", h
-          assert h["version"]==os.environ["EXPECTED_VERSION"], h
-          assert h["protocol_version"]==1, h
-          assert h["data_schema_version"]==1, h
-          assert h["config_access"]=="READ_ONLY", h
-          assert h["backup_checkpoint_available"] is False, h
+          test "$ready" = 1
+          python3 - <<'PY'
+          import os,json
+          h=json.load(open('.ci/health.json'))
+          assert h['status']=='healthy' and h['version']==os.environ['EXPECTED_VERSION'],h
+          assert h['protocol_version']==1 and h['data_schema_version']==1 and h['config_access']=='READ_ONLY',h
           PY
-          if docker exec hadc-companion-validate sh -c 'touch /homeassistant/.hadc-write-probe'; then
-            echo "ERROR: read-only Home Assistant mount accepted a write." >&2
-            exit 1
-          fi
-
-
-  apparmor-runtime:
-    needs: unit-tests
+          test "$(curl -ksS -o /dev/null -w '%{http_code}' https://127.0.0.1:18091/api/v1/info)" = 401
+          if docker exec hadc-ci sh -c 'touch /homeassistant/.hadc-write-probe'; then exit 1; fi
+      - name: Upgrade from immutable released image (read-only)
+        run: sudo python3 tools/ci_upgrade_probe.py hadc-ci "$EXPECTED_VERSION" read-only
+  apparmor:
+    needs: review
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-
-      - name: Ensure AppArmor tooling
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - name: Real kernel profile and isolated processes
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v apparmor_parser >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y apparmor-utils
-          fi
-          sudo apparmor_parser --version
-
-      - name: Build image
-        shell: bash
-        run: |
-          set -euo pipefail
+          command -v apparmor_parser || { sudo apt-get update && sudo apt-get install -y apparmor-utils; }
           version="$(sed -n 's/^version: "\(.*\)"/\1/p' hadc_companion/config.yaml)"
-          docker build --pull --platform linux/amd64 \
-            --build-arg BUILD_VERSION="$version" \
-            --build-arg BUILD_ARCH=amd64 \
-            --tag hadc-companion:apparmor hadc_companion
-
-      - name: Load HADC AppArmor profile
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apparmor_parser -r -W hadc_companion/apparmor.txt
-          sudo apparmor_status | grep -F "hadc_companion"
-
-      - name: Start container under HADC AppArmor profile
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p .ci-apparmor/homeassistant .ci-apparmor/data
-          # Supervisor provides /data as the App's writable persistent mount.
-          # Make the CI bind mount writable without granting dac_override.
-          chmod 0777 .ci-apparmor/data
-          printf '%s\n' \
-            "template:" \
-            "  - sensor:" \
-            "      - name: CI" \
-            "        state: \"{{ states('sensor.ci_temperature') }}\"" \
-            > .ci-apparmor/homeassistant/configuration.yaml
-
-          docker run -d \
-            --name hadc-companion-apparmor \
-            --security-opt apparmor=hadc_companion \
-            -p 18092:18091 \
-            -v "$PWD/.ci-apparmor/homeassistant:/homeassistant:ro" \
-            -v "$PWD/.ci-apparmor/data:/data" \
-            hadc-companion:apparmor
-
-          diagnostics() {
-            echo "=== Container logs ==="
-            docker logs hadc-companion-apparmor || true
-            echo "=== Recent AppArmor kernel events ==="
-            sudo journalctl -k --since "3 minutes ago" --no-pager | grep -Ei 'apparmor|DENIED' || true
-          }
-
+          docker build --pull --build-arg BUILD_VERSION="$version" --build-arg BUILD_ARCH=amd64 -t hadc-ci-aa hadc_companion
+          sed 's/^profile hadc_companion flags/profile local_hadc_companion flags/' hadc_companion/apparmor.txt > .ci-apparmor-profile
+          sudo apparmor_parser -r -W .ci-apparmor-profile
           cleanup() {
-            docker rm -f hadc-companion-apparmor >/dev/null 2>&1 || true
-            sudo apparmor_parser -R hadc_companion/apparmor.txt >/dev/null 2>&1 || true
+            result=$?
+            if [ "$result" -ne 0 ]; then
+              docker logs hadc-ci-aa-run 2>&1 || true
+              sudo journalctl -k --since '3 minutes ago' --no-pager | grep -Ei 'apparmor|DENIED' || true
+            fi
+            docker rm -f hadc-ci-aa-run >/dev/null 2>&1 || true
+            sudo apparmor_parser -R .ci-apparmor-profile
+            return "$result"
           }
           trap cleanup EXIT
-
-          sleep 2
-          if ! docker ps --filter "name=^/hadc-companion-apparmor$" --format '{{.Names}}' | grep -qx hadc-companion-apparmor; then
-            diagnostics
-            exit 1
-          fi
-
-          ok=0
-          for attempt in $(seq 1 30); do
-            if curl --fail --silent --show-error --insecure https://127.0.0.1:18092/health > .ci-apparmor/health.json; then
-              ok=1
-              break
-            fi
-            if ! docker ps --filter "name=^/hadc-companion-apparmor$" --format '{{.Names}}' | grep -qx hadc-companion-apparmor; then
-              diagnostics
-              exit 1
-            fi
+          root="$PWD/.ci-supervisor/supervisor"
+          data="$root/apps/data/local_hadc_companion"
+          mkdir -p "$root/homeassistant" "$data/isolated-ledger" "$data/tls"
+          printf '%s\n' 'template: []' > "$root/homeassistant/configuration.yaml"
+          cp "$root/homeassistant/configuration.yaml" "$root/homeassistant/templates.yaml"
+          echo 'synthetic ledger' > "$data/isolated-ledger/probe"
+          echo 'synthetic TLS key' > "$data/tls/key.pem"
+          # Match Supervisor's root-owned mounts, without granting DAC override.
+          sudo chown -R 0:0 "$root/homeassistant" "$data"
+          sudo chmod 0700 "$data" "$data/isolated-ledger" "$data/tls"
+          for phase in start restart broker; do
+            docker run --rm --network none --security-opt apparmor=local_hadc_companion -v "$root/homeassistant:/homeassistant:rw" -v "$data:/data:rw" -v "$PWD/tools/ci_apparmor_probe.py:/opt/hadc-companion/check.py:ro" --entrypoint python3 hadc-ci-aa /opt/hadc-companion/check.py "$phase"
+          done
+          # Synthetic Supervisor-shaped bind paths, not a real Supervisor.
+          # Use a fresh root-owned data directory for full startup; the probe above tested key persistence separately.
+          mv "$data" "$data-probe"
+          sudo install -d -o 0 -g 0 -m 0700 "$data"
+          docker run -d --name hadc-ci-aa-run --security-opt apparmor=local_hadc_companion -p 127.0.0.1:18092:18091 -v "$root/homeassistant:/homeassistant:rw" -v "$data:/data:rw" hadc-ci-aa
+          ready=0
+          for i in $(seq 1 40); do
+            if curl -fkSs https://127.0.0.1:18092/health > .ci-aa-health.json; then ready=1; break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' hadc-ci-aa-run)" != true ]; then break; fi
             sleep 1
           done
-          if [ "$ok" != "1" ]; then
-            diagnostics
-            exit 1
-          fi
-
-          if docker exec hadc-companion-apparmor sh -c 'touch /homeassistant/.hadc-write-probe'; then
-            echo "ERROR: AppArmor/runtime combination allowed Home Assistant config write." >&2
-            exit 1
-          fi
-
-          echo "Custom AppArmor runtime startup: PASS"
+          docker logs hadc-ci-aa-run
+          test "$ready" = 1
+          python3 - <<'PY'
+          import json
+          h=json.load(open('.ci-aa-health.json'))
+          assert h['status']=='healthy' and h['config_access']=='ISOLATED_READER_AND_BROKER',h
+          PY
+          sudo python3 tools/ci_upgrade_probe.py hadc-ci-aa "$version" isolated

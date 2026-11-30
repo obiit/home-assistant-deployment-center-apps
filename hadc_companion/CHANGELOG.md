@@ -1,18 +1,45 @@
+# 0.5.6 · intern utvecklingskandidat
+
+- Renodlat publikt källträd och generell validering av tillåtna operationer.
+- Ingen ny skrivbehörighet, ingen ändring av appidentitet, dataschema eller AppArmor.
+- Container- och Supervisor-kvalificering återstår.
+
+# 0.5.5 · intern utvecklingskandidat
+
+- Hårdare kontroll av backupens exakta källtäckning och förbrukning vid beständig journalreservation.
+- Separat signerat revisionsformat för oberoende källgrupper, testat isolerat. Den installerade broker-vägen använder fortfarande v1; ingen ny skrivbehörighet eller ändrad AppArmor.
+- Inte kvalificerad för publicering eller Supervisor-uppgradering.
+
+# 0.5.4 · intern utvecklingskandidat
+
+- Generell källbunden YAML-nodgranskning och metadata för fler YAML-källor.
+- Inga nya skrivbehörigheter. Det befintliga scalar-kontraktet är fortsatt separat.
+- Oförändrad appidentitet, protokoll, datalagring och AppArmor.
+
+# 0.5.3 · utvecklingskandidat
+
+- Generella förtroende- och mountkontroller i separat broker_trust-modul.
+- Ny explicit file_writer_enrollment; okända registreringsfält ger ingen skrivbehörighet.
+- Oförändrad slug, protokoll, dataschema, parning och ankarformat.
+- Kräver kvalificerad Desktop och Supervisor före skrivning.
+
+# 0.5.1 · tidigare lokal kandidat
+
+Beständigt opt-in-ankare för målproben. Samma parning, TLS-filer och protokoll 1. Se DOCS.md om nyckelförlust.
+
+# 0.5.0
+
+Ordinarie app med separata AppArmor-profiler, mål- och nyckelbunden registrering, signerade template-revisioner och kontroll av dekrypterade filoriginal i Supervisor-fullbackup. [Driftguide](DOCS.md).
+
+# 0.4.0
+
+- En installerbar Companion med den ordinarie appens identitet, konfigurationsmontering och parning.
+- Ett autentiserat adapterbesked redovisar inventering, källgranskning, backup och spärrad filskrivning. En lokal målkorrelerad bedömning redovisar deklarativa filändringar och deras observerade beroenden.
+- Samtidig första uppstart skyddas av ett lås. Befintliga TLS-nycklar återanvänds. Ofullständiga eller hårdlänkade identiteter stoppas.
+- En portabel transaktionsmotor tar en explicit lokal regel för tillåtna filoperationer. Utvecklingsriggen kan utöva denna mot isolerade konfigurationsfiler. HAOS-skrivisolering återstår.
+- Utgivningspaketet använder låsta Python-beroenden för båda stödda arkitekturerna.
+
 # Changelog
-
-## 0.2.0
-
-Backup & Validation foundation for Desktop 0.1.11.
-
-- Adds Home Assistant Supervisor API access with the dedicated `backup` role only.
-- Keeps Home Assistant configuration mounted read-only.
-- Adds `backup_checkpoint_v1` capability discovery without changing protocol v1 or persistent data schema v1.
-- Adds a narrow authenticated API for backup metadata, protected full checkpoint creation and backup download.
-- HADC checkpoints are compressed, local, database-inclusive and password protected.
-- Companion never persists the checkpoint password.
-- Restore and delete are deliberately not exposed.
-- Keeps Home Assistant API, Docker API, host networking, privileged capabilities and full host access disabled.
-- Adds unit tests for strict checkpoint policy, metadata sanitization, streamed download and path-traversal rejection.
 
 ## 0.1.3
 
