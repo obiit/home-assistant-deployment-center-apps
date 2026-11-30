@@ -1,14 +1,16 @@
 FROM ghcr.io/home-assistant/base-python:3.14-alpine3.24-2026.08.0
 
-ARG BUILD_VERSION=0.2.0
+ARG BUILD_VERSION=0.5.6
 ARG BUILD_ARCH=amd64
 
-RUN apk add --no-cache openssl
+COPY requirements.txt /tmp/hadc-requirements.txt
+RUN python3 -m pip install --no-cache-dir --only-binary=:all: --target /opt/hadc-companion/vendor -r /tmp/hadc-requirements.txt
 
 WORKDIR /opt/hadc-companion
 COPY hadc_companion/ ./hadc_companion/
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
+ENV PYTHONPATH=/opt/hadc-companion/vendor \
+    PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     HADC_CONFIG_ROOT=/homeassistant \
     HADC_DATA_ROOT=/data \
@@ -21,10 +23,10 @@ LABEL \
     io.hass.type="app" \
     io.hass.arch="${BUILD_ARCH}" \
     io.hass.name="HADC Companion" \
-    io.hass.description="Read-only evidence and protected checkpoint companion for Home Assistant Deployment Center" \
+    io.hass.description="Paired companion for Home Assistant Deployment Center" \
     io.hass.url="https://github.com/obiit/home-assistant-deployment-center-apps" \
     org.opencontainers.image.title="HADC Companion" \
-    org.opencontainers.image.description="Read-only Home Assistant evidence service with least-privilege backup checkpoints" \
+    org.opencontainers.image.description="Home Assistant configuration inventory, source review and verified backup" \
     org.opencontainers.image.source="https://github.com/obiit/home-assistant-deployment-center-apps"
 
 EXPOSE 18091

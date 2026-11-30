@@ -11,6 +11,20 @@ from typing import Any, BinaryIO, Callable
 SUPERVISOR_BASE_URL = "http://supervisor"
 
 
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate field in Supervisor metadata")
+        result[key] = value
+    return result
+
+
+class _NoSupervisorRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class SupervisorBackupError(RuntimeError):
     def __init__(self, code: str, message: str, status: int | None = None) -> None:
         super().__init__(message)
@@ -30,8 +44,13 @@ class SupervisorBackupClient:
         self._token = token
         self._base_url = base_url.rstrip("/")
         self._opener = opener or urllib.request.build_opener(
-            urllib.request.ProxyHandler({})
+            urllib.request.ProxyHandler({}), _NoSupervisorRedirect()
         ).open
+
+    def protected_writer_identity(self, slug: str) -> bool:
+        # Fixed self endpoint. Never accept a Supervisor path from the client.
+        info = self._request_json("GET", "/addons/self/info", timeout=8)
+        return info.get("slug") == slug and info.get("protected") is True and info.get("apparmor") == "profile"
 
     def list_backups(self) -> list[dict[str, Any]]:
         data = self._request_json("GET", "/backups")
@@ -48,7 +67,13 @@ class SupervisorBackupClient:
         data = self._request_json("GET", f"/backups/{urllib.parse.quote(slug)}/info")
         return self._sanitize_backup(data)
 
-    def create_full_backup(self, name: str, password: str) -> dict[str, Any]:
+    def get_backup_evidence_metadata(self, slug: str) -> dict[str, Any]:
+        # Independent evidence must distinguish absent fields from false/true.
+        # Never return this raw response through a network endpoint.
+        self._validate_slug(slug)
+        return self._request_json("GET", f"/backups/{urllib.parse.quote(slug)}/info")
+
+    def create_full_backup(self, name: str, password: str, *, binding: dict | None = None) -> dict[str, Any]:
         clean_name = name.strip()
         if not clean_name or len(clean_name) > 120:
             raise ValueError("Backup name must be 1-120 characters.")
@@ -65,6 +90,7 @@ class SupervisorBackupClient:
                 "location": None,
                 "homeassistant_exclude_database": False,
                 "background": False,
+                **({"extra":{"hadc":binding}} if binding is not None else {}),
             },
             timeout=30 * 60,
         )
@@ -140,7 +166,9 @@ class SupervisorBackupClient:
         try:
             response = self._opener(request, timeout=timeout)
             with response:
-                raw = response.read()
+                raw = response.read(4 * 1024 * 1024 + 1)
+                if len(raw) > 4 * 1024 * 1024:
+                    raise SupervisorBackupError("SUPERVISOR_RESPONSE_LIMIT", "Metadata exceeds the response limit.")
         except urllib.error.HTTPError as exc:
             raise self._http_error(exc) from exc
         except urllib.error.URLError as exc:
@@ -150,8 +178,8 @@ class SupervisorBackupClient:
             ) from exc
 
         try:
-            envelope = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            envelope = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+        except (ValueError, RecursionError) as exc:
             raise SupervisorBackupError(
                 "SUPERVISOR_INVALID_JSON",
                 "Supervisor returned invalid JSON.",
@@ -222,7 +250,7 @@ class SupervisorBackupClient:
     def _http_error(exc: urllib.error.HTTPError) -> SupervisorBackupError:
         message = f"Supervisor returned HTTP {exc.code}."
         try:
-            raw = exc.read()
+            raw = exc.read(16384)
             envelope = json.loads(raw.decode("utf-8"))
             if isinstance(envelope, dict) and isinstance(envelope.get("message"), str):
                 message = envelope["message"]

@@ -1,9 +1,8 @@
 name: HADC Companion
-version: "0.2.0"
+version: "0.5.6"
 slug: hadc_companion
 description: >-
-  Read-only companion for Home Assistant Deployment Center. Inventories supported
-  Home Assistant configuration sources without exposing secret values.
+  Inventory, verified backups and locally enrolled file revisions for Home Assistant Deployment Center.
 url: "https://github.com/obiit/home-assistant-deployment-center-apps/tree/main/hadc_companion"
 arch:
   - amd64
@@ -11,13 +10,16 @@ arch:
 init: false
 startup: application
 boot: auto
-homeassistant: "2026.4.0"
 hassio_api: true
 hassio_role: backup
 apparmor: true
+# Experimental read-only identity route; no additional host port or HA API permission.
+ingress: true
+ingress_port: 8099
+panel_admin: true
 map:
   - type: homeassistant_config
-    read_only: true
+    read_only: false
     path: /homeassistant
 ports:
   18091/tcp: 18091
@@ -28,8 +30,23 @@ options:
   scan_interval_minutes: 15
   pairing_window_minutes: 10
   max_file_size_kb: 2048
+  enable_local_source_review: false
+  enable_target_identity_probe: false
+  enable_installation_anchor: false
+  enable_source_content_review: false
+  enable_file_checkpoint: false
+  file_writer_enrollment: ""
+  approved_source_ids: []
 schema:
   scan_interval_minutes: "int(1,1440)"
   pairing_window_minutes: "int(2,60)"
   max_file_size_kb: "int(64,16384)"
+  enable_local_source_review: bool
+  enable_target_identity_probe: bool
+  enable_installation_anchor: bool
+  enable_source_content_review: bool
+  enable_file_checkpoint: bool
+  file_writer_enrollment: str?
+  approved_source_ids:
+    - str
 image: "ghcr.io/obiit/hadc-companion"

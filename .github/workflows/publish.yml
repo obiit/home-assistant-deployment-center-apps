@@ -1,55 +1,50 @@
 name: Publish HADC Companion
-# HADC publication contract: version tags are immutable; workflow actions are SHA-pinned.
-
+# Manual release only. A reviewed commit must pass the native and kernel checks.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "hadc_companion/**"
-      - "repository.yaml"
-      - ".github/workflows/publish.yml"
   workflow_dispatch:
-
-env:
-  ARCHITECTURES: '["amd64", "aarch64"]'
-  IMAGE_NAME: hadc-companion
-
 permissions:
   actions: read
   contents: read
-
+concurrency:
+  group: hadc-companion-publish
+  cancel-in-progress: false
+env:
+  ARCHITECTURES: '["amd64", "aarch64"]'
+  IMAGE_NAME: hadc-companion
 jobs:
+  validate:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/validate.yml
   init:
+    needs: validate
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       version: ${{ steps.version.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - name: Read and validate App version
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Review gate and app version
         id: version
         shell: bash
         run: |
           set -euo pipefail
+          python3 tools/publication_guard.py
           version="$(sed -n 's/^version: "\(.*\)"/\1/p' hadc_companion/config.yaml)"
-          test -n "$version"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "version=$version" >> "$GITHUB_OUTPUT"
           grep -q 'image: "ghcr.io/obiit/hadc-companion"' hadc_companion/config.yaml
           ! grep -q '^ARG BUILD_FROM' hadc_companion/Dockerfile
-      - name: Unit tests before publish
-        env:
-          PYTHONPATH: hadc_companion
-        run: |
-          python3 -m compileall -q hadc_companion/hadc_companion hadc_companion/tests
-          python3 -m unittest discover -s hadc_companion/tests -v
+          # Refuse reuse of an already published generic version tag.
+          if docker buildx imagetools inspect "ghcr.io/obiit/hadc-companion:$version" >/dev/null 2>&1; then
+            echo 'Version already exists; choose a fresh release version.' >&2
+            exit 1
+          fi
       - name: Prepare native build matrix
         id: matrix
         uses: home-assistant/builder/actions/prepare-multi-arch-matrix@7412f0023ea9b6e58e8bb5059f1660f51376f49a
         with:
           architectures: ${{ env.ARCHITECTURES }}
           image-name: ${{ env.IMAGE_NAME }}
-
   build:
     name: Build and sign ${{ matrix.arch }}
     needs: init
@@ -63,8 +58,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.init.outputs.matrix) }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Build, publish and sign architecture image
         uses: home-assistant/builder/actions/build-image@7412f0023ea9b6e58e8bb5059f1660f51376f49a
         with:
@@ -72,16 +66,12 @@ jobs:
           container-registry-password: ${{ secrets.GITHUB_TOKEN }}
           context: hadc_companion
           image: ${{ matrix.image }}
-          image-tags: |
-            ${{ needs.init.outputs.version }}
-            latest
-          push: "true"
-          cosign: "true"
+          image-tags: ${{ needs.init.outputs.version }}
+          push: 'true'
+          cosign: 'true'
           skip-existing: ${{ needs.init.outputs.version }}
           version: ${{ needs.init.outputs.version }}
-
   manifest:
-    name: Publish and sign multi-arch manifest
     needs: [init, build]
     runs-on: ubuntu-24.04
     permissions:
@@ -90,27 +80,20 @@ jobs:
       packages: write
       id-token: write
     steps:
-      - name: Publish generic image manifest
+      - name: Publish and sign multi-arch manifest
         uses: home-assistant/builder/actions/publish-multi-arch-manifest@7412f0023ea9b6e58e8bb5059f1660f51376f49a
         with:
           architectures: ${{ env.ARCHITECTURES }}
           container-registry-password: ${{ secrets.GITHUB_TOKEN }}
           image-name: ${{ env.IMAGE_NAME }}
-          image-tags: |
-            ${{ needs.init.outputs.version }}
-            latest
-          cosign: "true"
+          image-tags: ${{ needs.init.outputs.version }}
+          cosign: 'true'
           skip-existing: ${{ needs.init.outputs.version }}
-
   verify-public:
-    name: Verify anonymous multi-arch pull
     needs: [init, manifest]
     runs-on: ubuntu-24.04
-    permissions:
-      actions: read
-      contents: read
     steps:
-      - name: Verify published image without registry credentials
+      - name: Verify anonymous multi-arch pull
         shell: bash
         run: |
           set -euo pipefail
@@ -120,10 +103,40 @@ jobs:
           docker buildx imagetools inspect --raw "$image" > manifest.json
           python3 - <<'PY'
           import json
-          with open("manifest.json", encoding="utf-8") as f:
-              manifest=json.load(f)
-          platforms={(m.get("platform",{}).get("os"),m.get("platform",{}).get("architecture")) for m in manifest.get("manifests",[])}
-          assert ("linux","amd64") in platforms, platforms
-          assert ("linux","arm64") in platforms, platforms
-          print("Anonymous multi-arch manifest verification: PASS")
+          manifest=json.load(open('manifest.json'))
+          platforms={(m.get('platform',{}).get('os'),m.get('platform',{}).get('architecture')) for m in manifest['manifests']}
+          assert ('linux','amd64') in platforms and ('linux','arm64') in platforms
+          print('PASS: anonymous manifest for both platforms')
           PY
+  verify-final-image:
+    needs: [init, verify-public]
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            platform: linux/amd64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Compare actual anonymously pulled image to reviewed source
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.init.outputs.version }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          python3 tools/publication_guard.py
+          image="ghcr.io/obiit/hadc-companion:$EXPECTED_VERSION"
+          docker logout ghcr.io >/dev/null 2>&1 || true
+          docker pull --platform '${{ matrix.platform }}' "$image"
+          test "$(docker image inspect -f '{{index .Config.Labels "io.hass.version"}}' "$image")" = "$EXPECTED_VERSION"
+          test "$(docker image inspect -f '{{index .Config.Labels "io.hass.arch"}}' "$image")" = "$EXPECTED_ARCH"
+          docker run --rm --network none --entrypoint python3 -v "$PWD:/review:ro" "$image" -c 'from pathlib import Path; a=Path("/review/hadc_companion/hadc_companion"); b=Path("/opt/hadc-companion/hadc_companion"); x={p.relative_to(a):p.read_bytes() for p in a.rglob("*") if p.is_file()}; y={p.relative_to(b):p.read_bytes() for p in b.rglob("*") if p.is_file()}; assert x==y'
+          docker run --rm --network none --entrypoint python3 --workdir /review -v "$PWD:/review:ro" -e PYTHONPATH=/review/hadc_companion:/opt/hadc-companion/vendor "$image" -m unittest discover -s /review/hadc_companion/tests -v
+          echo 'PASS: pulled release image matches the approved application and passes tests'

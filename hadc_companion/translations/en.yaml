@@ -8,5 +8,19 @@ configuration:
   max_file_size_kb:
     name: Maximum file size
     description: Maximum size in KiB of an individual source file analyzed by the scanner.
+  enable_local_source_review:
+    name: Local source review
+  enable_target_identity_probe:
+    name: Verify target over administrator ingress
+  enable_installation_anchor:
+    name: Sign target proof with a persistent local anchor
+  enable_source_content_review:
+    name: Preview local source fragments
+  enable_file_checkpoint:
+    name: Verified full backup for file review
+  file_writer_enrollment:
+    name: Desktop and target enrollment code
+  approved_source_ids:
+    name: Locally approved file identifiers
 network:
   18091/TCP: HADC Companion HTTPS API

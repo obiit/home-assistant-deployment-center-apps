@@ -45,6 +45,7 @@ profile hadc_companion flags=(attach_disconnected,mediate_deleted) {
   # Companion application code is immutable at runtime.
   /opt/hadc-companion/ r,
   /opt/hadc-companion/** r,
+  /opt/hadc-companion/vendor/**.so* mr,
 
   # Companion persistent lifecycle state.
   /data/ rw,
@@ -53,10 +54,82 @@ profile hadc_companion flags=(attach_disconnected,mediate_deleted) {
   /data/**/ rwk,
   /data/** rwk,
 
-  # Home Assistant configuration stays read-only at both the Docker
+  # The bootstrap has read access. Only the permanent broker profile can write.
+  # Older installations used read-only access at both the Docker
   # mount and AppArmor layers. Internal storage remains denied.
   /homeassistant/ r,
   /homeassistant/** r,
   deny /homeassistant/.storage/ r,
   deny /homeassistant/.storage/** r,
+
+  /proc/@{pid}/attr/{current,apparmor/current} rw,
+  /proc/@{pid}/mountinfo r,
+  change_profile -> *hadc_companion//reader,
+  change_profile -> *hadc_companion//broker,
+  profile reader flags=(attach_disconnected,mediate_deleted) {
+    #include <abstractions/base>
+    network inet stream,
+    network inet6 stream,
+    network unix stream,
+    deny ptrace,
+    deny /proc/*/environ r,
+    deny /run/s6/container_environment/{,**} r,
+    /etc/{hosts,host.conf,resolv.conf,nsswitch.conf,passwd,group,localtime} r,
+    /etc/ssl/** r,
+    /usr/share/zoneinfo/** r,
+    /lib/** mr,
+    /usr/lib/** mr,
+    /usr/local/lib/** mr,
+    /opt/hadc-companion/{,**} r,
+    /opt/hadc-companion/vendor/**.so* mr,
+    /proc/sys/crypto/fips_enabled r,
+    /proc/@{pid}/{mountinfo,attr/current,attr/apparmor/current} r,
+    /dev/{null,urandom,random} rw,
+    /homeassistant/{,**} r,
+    deny /homeassistant/{.storage,.storage/**,secrets.yaml,**/secrets.yaml} r,
+    /data/ r,
+    /data/options.json r,
+    /data/state.json r,
+    /data/tls/cert.pem r,
+    /data/{state.json,state.tmp,latest-inventory.json,latest-inventory.tmp} rwk,
+    /data/{tls,file-pilot}/{,**} rwk,
+    /data/installation-identity/ rw,
+    /data/installation-identity/anchor.pem rw,
+    deny /data/isolated-ledger/{,**} rwkl,
+    deny /homeassistant/{,**} wklx,
+  }
+  profile broker flags=(attach_disconnected,mediate_deleted) {
+    #include <abstractions/base>
+    network inet stream,
+    network inet6 stream,
+    network unix stream,
+    deny ptrace,
+    deny /proc/*/environ r,
+    deny /run/s6/container_environment/{,**} r,
+    /etc/{hosts,host.conf,resolv.conf,nsswitch.conf,passwd,group,localtime} r,
+    /etc/ssl/** r,
+    /usr/share/zoneinfo/** r,
+    /lib/** mr,
+    /usr/lib/** mr,
+    /usr/local/lib/** mr,
+    /opt/hadc-companion/{,**} r,
+    /opt/hadc-companion/vendor/**.so* mr,
+    /proc/sys/crypto/fips_enabled r,
+    /proc/@{pid}/{mountinfo,attr/current,attr/apparmor/current} r,
+    /dev/{null,urandom,random} rw,
+    /homeassistant/{,**} r,
+    deny /homeassistant/{.storage,.storage/**,secrets.yaml,**/secrets.yaml} r,
+    /data/ r,
+    /data/options.json r,
+    /data/state.json r,
+    /data/tls/cert.pem r,
+    deny /data/tls/key.pem r,
+    deny /data/installation-identity/{,**} rwkl,
+    /data/isolated-ledger/{,**} rwk,
+    /homeassistant/{rest,template,templates,sensors,sensor}.yaml rwk,
+    /homeassistant/{rest,template,templates,sensors,hadc-managed}/{rest,template,templates,sensors,sensor}.yaml rwk,
+    /homeassistant/hadc-managed/[a-z]*.yaml rwk,
+    /homeassistant/.hadc-stage-* rwk,
+    /homeassistant/{rest,template,templates,sensors,hadc-managed}/.hadc-stage-* rwk,
+  }
 }

@@ -8,5 +8,19 @@ configuration:
   max_file_size_kb:
     name: Maximal filstorlek
     description: Maximal storlek i KiB för en enskild källfil som analyseras.
+  enable_local_source_review:
+    name: Granskning av lokala källor
+  enable_target_identity_probe:
+    name: Målverifiering via administratörens ingress
+  enable_installation_anchor:
+    name: Signera målproben med beständigt lokalt ankare
+  enable_source_content_review:
+    name: Tillåt lokal förhandsvisning av källfragment
+  enable_file_checkpoint:
+    name: Verifierad fullbackup för filgranskning
+  file_writer_enrollment:
+    name: Registreringskod för Windowsnyckel och mål
+  approved_source_ids:
+    name: Lokalt godkända käll-ID
 network:
   18091/TCP: HADC Companion HTTPS-API
