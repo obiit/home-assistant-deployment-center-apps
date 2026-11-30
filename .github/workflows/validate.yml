@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
       - run: python3 tools/publication_guard.py
       - run: python3 -B tools/test_publication_guard.py
   native:
@@ -30,7 +30,7 @@ jobs:
             platform: linux/arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
       - name: Native build with declared Python dependencies
         shell: bash
         run: |
@@ -48,13 +48,18 @@ jobs:
           set -euo pipefail
           docker run --rm --network none --entrypoint python3 -v "$PWD:/review:ro" hadc-ci -c 'from pathlib import Path; a=Path("/review/hadc_companion/hadc_companion"); b=Path("/opt/hadc-companion/hadc_companion"); x={p.relative_to(a):p.read_bytes() for p in a.rglob("*") if p.is_file()}; y={p.relative_to(b):p.read_bytes() for p in b.rglob("*") if p.is_file()}; assert x==y'
           mkdir -p .ci/homeassistant .ci/data
+          sudo chown 0:0 .ci/data
+          sudo chmod 0700 .ci/data
           printf '%s\n' 'template: []' > .ci/homeassistant/configuration.yaml
           docker run -d --name hadc-ci -p 127.0.0.1:18091:18091 -v "$PWD/.ci/homeassistant:/homeassistant:ro" -v "$PWD/.ci/data:/data" hadc-ci
           trap 'docker logs hadc-ci; docker rm -f hadc-ci' EXIT
+          ready=0
           for i in $(seq 1 40); do
-            if curl -fkSs https://127.0.0.1:18091/health > .ci/health.json; then break; fi
+            if curl -fkSs https://127.0.0.1:18091/health > .ci/health.json; then ready=1; break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' hadc-ci)" != true ]; then break; fi
             sleep 1
           done
+          test "$ready" = 1
           python3 - <<'PY'
           import os,json
           h=json.load(open('.ci/health.json'))
@@ -68,7 +73,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
       - name: Real kernel profile and isolated processes
         shell: bash
         run: |
@@ -78,7 +83,17 @@ jobs:
           docker build --pull --build-arg BUILD_VERSION="$version" --build-arg BUILD_ARCH=amd64 -t hadc-ci-aa hadc_companion
           sed 's/^profile hadc_companion flags/profile local_hadc_companion flags/' hadc_companion/apparmor.txt > .ci-apparmor-profile
           sudo apparmor_parser -r -W .ci-apparmor-profile
-          trap 'docker rm -f hadc-ci-aa-run >/dev/null 2>&1 || true; sudo apparmor_parser -R .ci-apparmor-profile' EXIT
+          cleanup() {
+            result=$?
+            if [ "$result" -ne 0 ]; then
+              docker logs hadc-ci-aa-run 2>&1 || true
+              sudo journalctl -k --since '3 minutes ago' --no-pager | grep -Ei 'apparmor|DENIED' || true
+            fi
+            docker rm -f hadc-ci-aa-run >/dev/null 2>&1 || true
+            sudo apparmor_parser -R .ci-apparmor-profile
+            return "$result"
+          }
+          trap cleanup EXIT
           root="$PWD/.ci-supervisor/supervisor"
           data="$root/apps/data/local_hadc_companion"
           mkdir -p "$root/homeassistant" "$data/isolated-ledger" "$data/tls"
@@ -86,20 +101,25 @@ jobs:
           cp "$root/homeassistant/configuration.yaml" "$root/homeassistant/templates.yaml"
           echo 'synthetic ledger' > "$data/isolated-ledger/probe"
           echo 'synthetic TLS key' > "$data/tls/key.pem"
+          # Match Supervisor's root-owned mounts, without granting DAC override.
+          sudo chown -R 0:0 "$root/homeassistant" "$data"
+          sudo chmod 0700 "$data" "$data/isolated-ledger" "$data/tls"
           for phase in start restart broker; do
             docker run --rm --network none --security-opt apparmor=local_hadc_companion -v "$root/homeassistant:/homeassistant:rw" -v "$data:/data:rw" -v "$PWD/tools/ci_apparmor_probe.py:/opt/hadc-companion/check.py:ro" --entrypoint python3 hadc-ci-aa /opt/hadc-companion/check.py "$phase"
           done
-          # Synthetic Supervisor-shaped bind paths, not a real Supervisor. Preserve anchor, remove only mock TLS fixture.
-          rm "$data/tls/key.pem"
-          # Use a new disposable data directory for full startup; the kernel probe above tested key persistence separately.
+          # Synthetic Supervisor-shaped bind paths, not a real Supervisor.
+          # Use a fresh root-owned data directory for full startup; the probe above tested key persistence separately.
           mv "$data" "$data-probe"
-          mkdir -p "$data"
+          sudo install -d -o 0 -g 0 -m 0700 "$data"
           docker run -d --name hadc-ci-aa-run --security-opt apparmor=local_hadc_companion -p 127.0.0.1:18092:18091 -v "$root/homeassistant:/homeassistant:rw" -v "$data:/data:rw" hadc-ci-aa
+          ready=0
           for i in $(seq 1 40); do
-            if curl -fkSs https://127.0.0.1:18092/health > .ci-aa-health.json; then break; fi
+            if curl -fkSs https://127.0.0.1:18092/health > .ci-aa-health.json; then ready=1; break; fi
+            if [ "$(docker inspect -f '{{.State.Running}}' hadc-ci-aa-run)" != true ]; then break; fi
             sleep 1
           done
           docker logs hadc-ci-aa-run
+          test "$ready" = 1
           python3 - <<'PY'
           import json
           h=json.load(open('.ci-aa-health.json'))

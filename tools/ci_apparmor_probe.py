@@ -15,6 +15,12 @@ phase=sys.argv[1]
 enter('local_hadc_companion','broker' if phase=='broker' else 'reader')
 assert '(enforce)' in label()
 if phase=='broker':
+    # Positive controls: same root UID, same synthetic source and ledger.
+    # Open without writing; a failed positive control invalidates the probe.
+    assert (data/'isolated-ledger/probe').read_text().strip()=='synthetic ledger'
+    with Path('/homeassistant/templates.yaml').open('ab'):
+        pass
+    denied(lambda:Path('/homeassistant/configuration.yaml').open('ab'))
     denied(key.read_bytes)
     denied(lambda:key.open('ab'))
     denied(lambda:(data/'tls/key.pem').read_bytes())
