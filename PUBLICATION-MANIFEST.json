@@ -1,13 +1,13 @@
 {
   "schema": "hadc.publication-review.v1",
   "files": {
-    ".github/workflows/publish.yml": "1ce539cea8602c244bbd248e90e4b581edc987c89e00fde5db7ed73765b2c6d1",
-    ".github/workflows/validate.yml": "35590b1d0599d2c5b4de8e0f823b3fc338673b74b6d14e7ec908b2a7f1e5f715",
+    ".github/workflows/publish.yml": "13e5be814423f5272a5a0846d5d62f17e485cc4ed6be4983c2af80a50ce052cc",
+    ".github/workflows/validate.yml": "80b403d450f2019ea328ea7a93e64fd83a2fc5b09035b22a3f879be97510de54",
     "PUBLICATION.md": "52e9ae0499fb522ae29e9592c6f5abec7e12571e0332ed7efe075be8d2cf3f70",
     "README.md": "7cf998e685acaebef04d1e15b2f44bd649e694415ac774d0082865658db39f12",
     "hadc_companion/CHANGELOG.md": "288289e54855d39abfff83dd7b0e5b6905720f7f73a9856149665da1fdadd813",
     "hadc_companion/DOCS.md": "a6ad1c21656274b8e3c368603746396b0fd76c034d5108a2b974ebcb92304954",
-    "hadc_companion/Dockerfile": "98b6fa4e95f03c9c12fb8706a1661a399f66d35c49bbd2a78e13e86b68d4a780",
+    "hadc_companion/Dockerfile": "c546cd944c5d0840d61ad7226cc383cbe67bb4af30bcc13eab5fb46924e24f56",
     "hadc_companion/README.md": "8c0a502c075ea92144c69f0f37186f27848eab2079ab69793f39180b88586b7e",
     "hadc_companion/apparmor.txt": "a992e64ab035128810b90000764fc3cb25116eb1742fea9f402af9a33e0f5e8d",
     "hadc_companion/config.yaml": "ab1f6b83c022ac60358917000a74109a6fa7d2f8e2b3c6be65dce1173cb63e35",
@@ -64,7 +64,7 @@
     "hadc_companion/translations/en.yaml": "f778abe69772700604e1dc77d4a0aeafc49ced04971bcf6f21d5b1956b70ae24",
     "hadc_companion/translations/sv.yaml": "456544fadee0d76f812ee53e11ba36fae0408d8f709e87192367b6d1ead1afdd",
     "repository.yaml": "7b99a1ef467503c4bb2f62b3da2cffd86b6abce68fd5883ecbe6b55ec61b51e5",
-    "tools/ci_apparmor_probe.py": "548480488476b44582dad958fede7131318902a14b96a2fa6f8fea166e4fec02",
+    "tools/ci_apparmor_probe.py": "88588524b44935889874676cac385b234cf68d51bcbe8096144c5122b97dbe2c",
     "tools/publication_guard.py": "67d738aee17073409cb6988c38fc1f86d5226631fd7fbf15b73e5b15afce4c40",
     "tools/test_publication_guard.py": "7b0aebff941e148cdaef159167dcfe0b229332b4b724efdba0c65252b87b9846"
   }

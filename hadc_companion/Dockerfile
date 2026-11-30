@@ -6,6 +6,11 @@ ARG BUILD_ARCH=amd64
 COPY requirements.txt /tmp/hadc-requirements.txt
 RUN python3 -m pip install --no-cache-dir --only-binary=:all: --target /opt/hadc-companion/vendor -r /tmp/hadc-requirements.txt
 
+# Make the pinned dependencies available even when the base image's init
+# sanitizes PYTHONPATH, and to the exec-restarted reader process.
+RUN python3 -I -c "import site; from pathlib import Path; Path(site.getsitepackages()[0], 'hadc-companion-vendor.pth').write_text('/opt/hadc-companion/vendor\n', encoding='utf-8')" \
+    && python3 -I -c "import cryptography, yaml, securetar, nacl"
+
 WORKDIR /opt/hadc-companion
 COPY hadc_companion/ ./hadc_companion/
 
