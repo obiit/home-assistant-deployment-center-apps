@@ -68,6 +68,8 @@ jobs:
           PY
           test "$(curl -ksS -o /dev/null -w '%{http_code}' https://127.0.0.1:18091/api/v1/info)" = 401
           if docker exec hadc-ci sh -c 'touch /homeassistant/.hadc-write-probe'; then exit 1; fi
+      - name: Upgrade from immutable released image (read-only)
+        run: sudo python3 tools/ci_upgrade_probe.py hadc-ci "$EXPECTED_VERSION" read-only
   apparmor:
     needs: review
     runs-on: ubuntu-24.04
@@ -125,3 +127,4 @@ jobs:
           h=json.load(open('.ci-aa-health.json'))
           assert h['status']=='healthy' and h['config_access']=='ISOLATED_READER_AND_BROKER',h
           PY
+          sudo python3 tools/ci_upgrade_probe.py hadc-ci-aa "$version" isolated
