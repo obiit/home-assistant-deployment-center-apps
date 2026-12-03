@@ -29,6 +29,17 @@ from .source_graph_review import DIR_FLAGS, read_file
 MAX_ENTRIES = 200_000
 MAX_EXPANDED = 96 * 1024**3
 CHUNK = 1024 * 1024
+DISK_RESERVE = 1024**3
+
+
+def require_disk(path,additional=0):
+    try:
+        space=os.statvfs(path)
+        free=space.f_bavail*space.f_frsize
+    except OSError:
+        raise CandidateError('BACKUP_DISK_SPACE_UNKNOWN') from None
+    need(type(additional) is int and additional>=0 and free>=DISK_RESERVE and additional<=free-DISK_RESERVE,
+         'BACKUP_DISK_SPACE_LOW')
 
 
 def utc():
@@ -98,6 +109,21 @@ class BudgetReader:
         return piece
 
 
+class StrictAbsenceTarInfo(tarfile.TarInfo):
+    # TarFile.next normally treats an invalid/truncated subsequent header as
+    # EOF. That is not sufficient evidence for absence of a selected path.
+    @classmethod
+    def fromtarfile(cls, tar):
+        try:
+            return super().fromtarfile(tar)
+        except tarfile.EOFHeaderError:
+            need(tar.fileobj.read(tarfile.BLOCKSIZE)==b'\0'*tarfile.BLOCKSIZE,
+                 'BACKUP_ABSENCE_TAR_END_INVALID')
+            raise
+        except tarfile.HeaderError:
+            raise CandidateError('BACKUP_ABSENCE_TAR_HEADER_INVALID') from None
+
+
 def verify_archive(stream, password, slug, binding, originals, check):
     """Verify metadata, a protected HA payload and byte-exact selected regular members."""
     def unique(rows):
@@ -127,10 +153,20 @@ def verify_archive(stream, password, slug, binding, originals, check):
              m.get("extra", {}).get("hadc") == binding, "BACKUP_ARCHIVE_METADATA_MISMATCH")
         pending = {"data/"+k:v for k,v in originals.items()}
         observed = set()
+        absent={name for name,value in pending.items() if value is None}
+        # Unlike a regular preimage, absence must be observed in an archive
+        # that positively includes the selected parent and its ancestors.
+        absent_parents={"/".join(name.split("/")[:i]) for name in absent for i in range(1,len(name.split("/")))}
+        # A byte-exact selected file is not a valid recovery preimage if the
+        # archive can reinterpret one of its parent directories as a link or
+        # a non-directory member. Verify these entries without extracting.
+        parents = {"/".join(name.split("/")[:i]) for name in pending
+                   for i in range(1,len(name.split("/")))}
+        observed_parents = set()
         with outer.extract_tar(wanted["homeassistant.tar.gz"]) as decrypted:
             with gzip.GzipFile(fileobj=decrypted, mode="rb") as plain:
                 limited = BudgetReader(plain, MAX_EXPANDED, check)
-                with tarfile.open(fileobj=limited, mode="r|") as inner:
+                with tarfile.open(fileobj=limited, mode="r|", tarinfo=StrictAbsenceTarInfo if absent else tarfile.TarInfo) as inner:
                     root_directory_seen=False
                     for n, member in enumerate(inner):
                         check()
@@ -143,18 +179,34 @@ def verify_archive(stream, password, slug, binding, originals, check):
                         need(not name.startswith("/") and "\\" not in name and
                              not any(part in {".", "..", ""} for part in name.split("/")),
                              "BACKUP_MEMBER_INVALID")
+                        if name in parents:
+                            need(name not in observed_parents and member.isdir() and member.size==0,
+                                 "BACKUP_PREIMAGE_PARENT_INVALID")
+                            observed_parents.add(name)
+                        # A selected regular member must not also be treated
+                        # as a directory containing further archive entries.
+                        need(not any(name.startswith(selected+"/") for selected in pending),
+                             "BACKUP_PREIMAGE_DESCENDANT_INVALID")
                         if name in pending:
                             original = pending[name]
+                            need(original is not None,"BACKUP_ABSENCE_CONTRADICTED")
                             need(name not in observed and member.isreg() and member.size == len(original),
                                  "BACKUP_PREIMAGE_INVALID")
                             with inner.extractfile(member) as saved:
                                 need(saved.read(len(original)+1) == original, "BACKUP_PREIMAGE_MISMATCH")
                             observed.add(name)
-                while limited.read(CHUNK):
-                    pass
+                    if absent:
+                        # Read through the stream object as well as the
+                        # underlying gzip reader: tarfile can buffer ahead.
+                        while tail:=inner.fileobj.read(CHUNK):
+                            check()
+                            need(not any(tail),'BACKUP_ABSENCE_TAR_TRAILING_DATA')
+                while tail:=limited.read(CHUNK):
+                    need(not absent or not any(tail),'BACKUP_ABSENCE_TAR_TRAILING_DATA')
             while decrypted.read(CHUNK):
                 check()
-        need(observed == set(pending), "BACKUP_PREIMAGE_MISSING")
+        need(observed == set(pending)-absent, "BACKUP_PREIMAGE_MISSING")
+        need(absent_parents<=observed_parents,"BACKUP_ABSENCE_PARENT_UNPROVEN")
     return core["version"]
 
 
@@ -167,6 +219,25 @@ def create(root, data_root, client, request, target, paired):
               "candidate_sha256":digest(c.candidate_bytes)} for c in bundle.candidates]
     need(request["expected_files"] == files and paired(), "CHECKPOINT_CANDIDATE_MISMATCH")
     originals = {c.binding.relative_path:_read(root, c.binding) for c in bundle.candidates}
+    if any(c.binding.absent for c in bundle.candidates):
+        from .adapter_policy import create_template_owner
+        from .source_graph_review import discover
+        graph=discover(root)
+        fd=os.open(root,DIR_FLAGS)
+        try:
+            for c in bundle.candidates:
+                if c.binding.absent:
+                    siblings=create_template_owner(root,graph,c.binding.relative_path)
+                    # A positive selected sibling ties the directory to the
+                    # actual live include rather than merely missing entries.
+                    sibling=siblings[0]
+                    witnessed=read_file(fd,sibling)
+                    # A mixed cohort may also update the witness file. Do not
+                    # replace its already bound before-image with a later read.
+                    need(sibling not in originals or originals[sibling]==witnessed,
+                         'CHECKPOINT_SOURCE_CHANGED')
+                    originals.setdefault(sibling,witnessed)
+        finally:os.close(fd)
     binding = {"request":key, "target":target, "proposal":bundle.proposal_sha256, "graph":bundle.graph_sha256}
     return backup_scope(root, data_root, client, password, binding, files, originals, paired,
                         lambda: prepare(root, request["proposal"], target).report() == bundle.report())
@@ -186,6 +257,7 @@ def backup_scope(root, data_root, client, password, binding, files, originals, p
     deadline = time.monotonic() + 3600
     def check():
         need(paired() and time.monotonic() < deadline, "CHECKPOINT_READ_INTERRUPTED")
+    require_disk(journal.directory)
     journal.reserve(key, binding["target"], binding["proposal"], binding["graph"])
     status = "BACKUP_REQUESTED"
     try:
@@ -204,6 +276,9 @@ def backup_scope(root, data_root, client, password, binding, files, originals, p
                  raw.get("compressed") is True, "BACKUP_REQUEST_BINDING_MISMATCH")
             return parse_metadata(raw, slug)
         before = info()
+        if before[2] is not None:
+            need(type(before[2]) is int and 0<before[2]<=MAX_ARCHIVE_BYTES,'BACKUP_SIZE_MISMATCH')
+            require_disk(journal.directory,before[2])
         h = hashlib.sha256()
         count = 0
         with tempfile.TemporaryFile(dir=journal.directory) as local:
@@ -214,6 +289,7 @@ def backup_scope(root, data_root, client, password, binding, files, originals, p
                     if not part: break
                     count += len(part)
                     need(count <= MAX_ARCHIVE_BYTES, "BACKUP_SIZE_LIMIT")
+                    require_disk(journal.directory,len(part))
                     local.write(part)
                     h.update(part)
             need(count > 0 and (before[2] is None or before[2] == count), "BACKUP_SIZE_MISMATCH")

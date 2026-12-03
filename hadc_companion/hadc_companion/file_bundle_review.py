@@ -9,7 +9,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from .file_candidate_review import (SourceBinding,TemplateEdit,AvailabilityAdd,Candidate,CandidateError,
-    digest,HEX,MAX_EDITS,MAX_TEMPLATE,materialize_yaml,materialize_pyscript)
+    digest,HEX,MAX_EDITS,MAX_TEMPLATE,materialize_yaml,materialize_pyscript,CREATE_TEMPLATE_PATH,absent_hash,_read)
 from .source_graph_review import discover
 from .source_content_review import sensitive,graph_sha256,SCOPES
 
@@ -59,7 +59,7 @@ class PreparedBundle:
                 'write_authorized':False,'rollback_authorized':False,'automatic_retry_authorized':False}
 
 
-OPERATIONS = frozenset(("EDIT_TEMPLATE_SCALARS", "REPLACE_PYSCRIPT", "REPLACE_YAML_NODES"))
+OPERATIONS = frozenset(("EDIT_TEMPLATE_SCALARS", "REPLACE_PYSCRIPT", "REPLACE_YAML_NODES", "CREATE_TEMPLATE_FILE"))
 
 
 def validate_operations(proposal):
@@ -69,6 +69,8 @@ def validate_operations(proposal):
     require(all(type(row) is dict and type(row.get("operation")) is str
                 and row["operation"] in OPERATIONS for row in proposal["files"]),
             "FILE_BUNDLE_OPERATION_DENIED")
+    # A cohort may include both new and existing sources. Explicit presence
+    # is bound per source in the signed scoped-v2 plan, not per package.
 
 
 def prepare(root:Path,proposal:dict,expected_target:str)->PreparedBundle:
@@ -90,11 +92,30 @@ def prepare(root:Path,proposal:dict,expected_target:str)->PreparedBundle:
         scope=next(iter(scopes)); ident=digest((scope+'\n'+file['path']).encode())
         require(ident not in sources,'FILE_BUNDLE_AMBIGUOUS_SOURCE_ID')
         sources[ident]=(file,scope)
-    seen=set(); candidates=[]
+    seen=set(); created_uids=set(); candidates=[]
     for operation in proposal['files']:
-        require(type(operation) is dict and operation.get('operation') in ('EDIT_TEMPLATE_SCALARS','REPLACE_PYSCRIPT','REPLACE_YAML_NODES'),
+        require(type(operation) is dict and operation.get('operation') in OPERATIONS,
                 'FILE_BUNDLE_OPERATION_DENIED')
         kind=operation['operation']
+        if kind=='CREATE_TEMPLATE_FILE':
+            require(exact(operation,('operation','source_id_sha256','original_sha256','relative_path','source_text')),
+                    'FILE_BUNDLE_OPERATION_FIELDS_INVALID')
+            path=operation['relative_path']; ident=operation['source_id_sha256']
+            require(type(path) is str and CREATE_TEMPLATE_PATH.fullmatch(path) and hash_ok(ident) and
+                    ident==digest(('TEMPLATE\n'+path).encode()) and ident not in sources and ident not in seen and
+                    operation['original_sha256']==absent_hash(ident),'CREATE_SOURCE_BINDING_INVALID')
+            binding=SourceBinding(path,operation['original_sha256'],'TEMPLATE',absent=True)
+            require(_read(root,binding) is None,'CREATE_SOURCE_ALREADY_PRESENT')
+            from .adapter_policy import create_template_effects,create_template_owner
+            data=safe_text(operation['source_text'],MAX_PYSCRIPT_BYTES)
+            create_template_owner(root,graph,path)
+            effects=create_template_effects(data)
+            uids={row[0] for row in effects}
+            require(not (created_uids & uids),'SCOPE_RUNTIME_NOT_UNIQUE')
+            created_uids.update(uids); seen.add(ident)
+            require(len(created_uids)<=32,'SCOPE_RUNTIME_NOT_UNIQUE')
+            candidates.append(Candidate(binding,data,len(effects),'EXPLICIT_ABSENCE_STATIC_TEMPLATE_CREATE'))
+            continue
         require(exact(operation,('operation','source_id_sha256','original_sha256',
             {'EDIT_TEMPLATE_SCALARS':'edits','REPLACE_PYSCRIPT':'source_text','REPLACE_YAML_NODES':'edits'}[kind])),'FILE_BUNDLE_OPERATION_FIELDS_INVALID')
         ident=operation['source_id_sha256']; original=operation['original_sha256']

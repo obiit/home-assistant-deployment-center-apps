@@ -1,5 +1,5 @@
 name: HADC Companion
-version: "0.5.6"
+version: "0.5.7"
 slug: hadc_companion
 description: >-
   Inventory, verified backups and locally enrolled file revisions for Home Assistant Deployment Center.
@@ -35,6 +35,7 @@ options:
   enable_installation_anchor: false
   enable_source_content_review: false
   enable_file_checkpoint: false
+  enable_extended_file_adapters: false
   file_writer_enrollment: ""
   approved_source_ids: []
 schema:
@@ -46,6 +47,7 @@ schema:
   enable_installation_anchor: bool
   enable_source_content_review: bool
   enable_file_checkpoint: bool
+  enable_extended_file_adapters: bool
   file_writer_enrollment: str?
   approved_source_ids:
     - str

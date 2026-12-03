@@ -1,4 +1,4 @@
-# Drift och utgivning av Companion 0.5.6
+# Drift och utgivning av Companion 0.5.7
 
 ## Uppgradering
 
@@ -12,6 +12,6 @@ Appen har en skrivbar konfigurationsmontering men kräver en verifierad Supervis
 
 ## Utgivning
 
-Kör `python3 tools/publication_guard.py` från förrådets rot. GitHub Actions validerar källkod, båda arkitekturerna och kernelisolering i en disponibel CI-miljö. Normal Supervisor-installation är ett separat acceptansprov; CI är inte HAOS. Publiceringsflödet är manuellt och kräver godkänd validering av samma commit. Installera aldrig en version innan publiceringsflödet har verifierat ett anonymt manifest för AMD64 och ARM64.
+Det privata Work-underlaget innehåller byggskriptet `tools/companion/release.sh` för lokala arkitekturbyggen. I det separata publika appförrådet körs `python3 tools/publication_guard.py` från dess rot. GitHub Actions validerar källkod, båda arkitekturerna och kernelisolering i en disponibel CI-miljö. Normal Supervisor-installation är ett separat acceptansprov; CI är inte HAOS. Publiceringsflödet är manuellt och kräver godkänd validering av samma commit. Installera aldrig en version innan publiceringsflödet har verifierat ett anonymt manifest för AMD64 och ARM64.
 
 [Officiell appkonfiguration](https://contributors.home-assistant.io/apps/reference/configuration/) · [AppArmor och skyddsläge](https://contributors.home-assistant.io/apps/guides/security/)

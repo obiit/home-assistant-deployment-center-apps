@@ -83,6 +83,35 @@ class ModularScopeTests(unittest.TestCase):
             self.assertFalse(result["write_authorized"])
             self.assertEqual(source.read_bytes(), original)
 
+    def test_template_node_revision_scope_and_runtime_effects(self):
+        import json
+        from hadc_companion.file_candidate_review import _nodes
+        from hadc_companion.yaml_node_review import raw_span
+        from hadc_companion.file_bundle_review import prepare
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); path=root/'template.yaml'
+            (root/'configuration.yaml').write_text('template: !include template.yaml\n')
+            path.write_text('- sensor:\n  - unique_id: sample_curve\n    state: "{{ 2 }}"\n')
+            before=path.read_bytes(); text=before.decode(); node=[0,'sensor',0]
+            source=digest(b'TEMPLATE\ntemplate.yaml'); target='e'*64
+            def proposal(value):
+                return {'schema':'hadc.file-change-proposal.v1','target_sha256':target,'source_graph_sha256':graph_sha256(discover(root)),
+                        'files':[{'operation':'REPLACE_YAML_NODES','source_id_sha256':source,'original_sha256':digest(before),
+                            'edits':[{'operation':'REPLACE_NODE','node_path':node,'original_fragment_sha256':digest(raw_span(text,_nodes(text)[tuple(node)]).encode()),'replacement_json':json.dumps(value)}]}]}
+            value={'unique_id':'sample_curve','state':'{{ 3 }}','icon':'mdi:flash'}
+            p=proposal(value)
+            result=adapter_policy.scoped_materializer(root,p,target,[source],[])
+            self.assertTrue(result['in_local_scope']); self.assertFalse(result['write_authorized'])
+            after=prepare(root,p,target).candidates[0].candidate_bytes
+            self.assertEqual(adapter_policy.template_node_effects(before,after),[['sample_curve','n|2','n|3',{'icon':None},{'icon':'mdi:flash'}]])
+            self.assertEqual(adapter_policy.template_node_effects(after,before),[['sample_curve','n|3','n|2',{'icon':'mdi:flash'},{'icon':None}]])
+            with self.assertRaisesRegex(CandidateError,'NOT_ENROLLED'):
+                adapter_policy.scoped_materializer(root,p,target,[],[])
+            for change in ({'unique_id':'different'},{'availability':'{{ true }}'},{'state':"{{ states('sensor.test') | float(0) }}"},{'icon':'{{ 1 }}'},{'name':'Other'}):
+                with self.subTest(change=change),self.assertRaises(CandidateError):
+                    adapter_policy.scoped_materializer(root,proposal(value|change),target,[source],['sensor.test'])
+            self.assertEqual(path.read_bytes(),before)
+
     def test_general_entrypoints_restrict_writes_to_local_enrollment_and_one_app(self):
         pkg = Path(adapter_policy.__file__).parent
         cfg = yaml.safe_load((pkg.parent / "config.yaml").read_text())

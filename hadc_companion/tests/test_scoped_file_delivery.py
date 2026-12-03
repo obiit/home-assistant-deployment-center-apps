@@ -24,9 +24,10 @@ from hadc_companion.scoped_file_revision import ScopedRevision, REVIEW, EXECUTE
 
 class ArchiveSupervisor:
     """Supervisor API test double; the encrypted archive uses the real HA library."""
-    def __init__(self, root, *, cipher=3):
+    def __init__(self, root, *, cipher=3, directory_entries=False):
         self.root=root
         self.cipher=cipher
+        self.directory_entries=directory_entries
         self.calls=0
         self.date=datetime.now(timezone.utc).isoformat()
         self.fault=None
@@ -44,6 +45,12 @@ class ArchiveSupervisor:
         with SecureTarArchive(mode="w",fileobj=stream,password=password,create_version=self.cipher) as outer:
             add(outer.tar,"backup.json",json.dumps(m).encode())
             with outer.create_tar("homeassistant.tar.gz",gzip=True) as inner:
+                if self.directory_entries:
+                    for path in [self.root, *(p for p in self.root.rglob("*") if p.is_dir())]:
+                        name="data" if path==self.root else "data/"+path.relative_to(self.root).as_posix()
+                        member=tarfile.TarInfo(name)
+                        member.type=tarfile.DIRTYPE
+                        inner.addfile(member)
                 if self.fault in ("root-directory","duplicate-root","root-link","root-file"):
                     for _ in range(2 if self.fault=="duplicate-root" else 1):
                         entry=tarfile.TarInfo(".")

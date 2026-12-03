@@ -23,6 +23,7 @@ from typing import Callable
 from .file_candidate_review import digest, Candidate
 from .source_graph_review import MAX_FILE
 
+RENAME_NOREPLACE=1
 RENAME_EXCHANGE=2
 
 class ExchangeError(Exception):
@@ -49,15 +50,25 @@ def _read_at(parent, name):
     finally: os.close(fd)
 
 
-def _exchange(parent,name,stage):
+def _rename(parent,name,stage,flags):
     try:
         rename=ctypes.CDLL(None,use_errno=True).renameat2
     except AttributeError:
         raise ExchangeError('ATOMIC_EXCHANGE_UNSUPPORTED') from None
     rename.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
     rename.restype=ctypes.c_int
-    if rename(parent,os.fsencode(name),parent,os.fsencode(stage),RENAME_EXCHANGE)!=0:
-        raise OSError(ctypes.get_errno(),'ATOMIC_EXCHANGE_FAILED')
+    if rename(parent,os.fsencode(name),parent,os.fsencode(stage),flags)!=0:
+        raise OSError(ctypes.get_errno(),'ATOMIC_RENAME_FAILED')
+
+
+def _exchange(parent,name,stage):
+    _rename(parent,name,stage,RENAME_EXCHANGE)
+
+
+def _move_absent(parent,name,destination):
+    # Atomic no-clobber move on the same filesystem. Failure is a hold;
+    # never fall back to os.rename (which can replace a foreign file).
+    _rename(parent,name,destination,RENAME_NOREPLACE)
 
 
 def _fixture_exchange(parent,name,original,candidate,record:Callable[[str],None],before_exchange=None):

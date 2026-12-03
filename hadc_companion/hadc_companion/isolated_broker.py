@@ -27,18 +27,29 @@ LEAVES={"rest.yaml","template.yaml","templates.yaml","sensors.yaml","sensor.yaml
 
 def scope_path(path):
     parent,_,leaf=path.rpartition("/")
-    return (
+    return (re.fullmatch(r"pyscript/[a-z][a-z0-9_]{0,47}\.py",path,re.ASCII) is not None or
         parent in {"","rest","template","templates","sensors","hadc-managed"} and
         (leaf in LEAVES or parent=="hadc-managed" and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}\.yaml",leaf) is not None))
 
-def scope(root,proposal,target):
+def scope(root,proposal,target,allow_extended=False):
     from .file_bundle_review import validate_operations
     validate_operations(proposal)
     need(isinstance(proposal,dict) and isinstance(proposal.get("files"),list) and all(
-        isinstance(op,dict) and op.get("operation")=="EDIT_TEMPLATE_SCALARS" for op in proposal["files"]),
+        isinstance(op,dict) and op.get("operation") in {"EDIT_TEMPLATE_SCALARS","REPLACE_YAML_NODES","REPLACE_PYSCRIPT","CREATE_TEMPLATE_FILE"} for op in proposal["files"]),
         "SCOPE_EXECUTABLE_OR_ADAPTER_UNQUALIFIED")
     bundle=prepare(root,proposal,target)
     need(all(scope_path(c.binding.relative_path) for c in bundle.candidates),"REVISION_OS_SCOPE_UNAVAILABLE")
+    need(allow_extended is True or all(c.binding.scope not in {"REST","PYSCRIPT_CANDIDATE"} and not c.binding.absent for c in bundle.candidates),"SCOPE_EXTENDED_ADAPTERS_NOT_ENABLED")
+    from .adapter_policy import source_effects
+    from .file_candidate_review import _read
+    for op,c in zip(proposal["files"],bundle.candidates,strict=True):
+        if op['operation']=='CREATE_TEMPLATE_FILE':
+            need(c.binding.absent and allow_extended is True,'SCOPE_EXTENDED_ADAPTERS_NOT_ENABLED')
+            source_effects(c.binding.relative_path,c.binding.scope,None,c.candidate_bytes)
+        if op["operation"] in {"REPLACE_YAML_NODES","REPLACE_PYSCRIPT"}:
+            need((op["operation"]=="REPLACE_YAML_NODES" and c.binding.scope in {"TEMPLATE","REST"}) or
+                 (op["operation"]=="REPLACE_PYSCRIPT" and c.binding.scope=="PYSCRIPT_CANDIDATE"),"SCOPE_TEMPLATE_REQUIRED")
+            source_effects(c.binding.relative_path,c.binding.scope,_read(root,c.binding),c.candidate_bytes)
     return bundle
 
 def attr():
@@ -109,9 +120,11 @@ def dispatch(parent,request,backups):
     need(stat.S_ISDIR(st.st_mode) and st.st_uid==os.geteuid() and not st.st_mode&0o077,"REVISION_PRIVATE_STORE_REQUIRED")
     if request["op"]=="history":
         return {"schema":"hadc.file-history.v1","target":target,"operations":Journal(private).history(target)}
+    def extended():return load_options(DATA)["enable_extended_file_adapters"] is True
     if request["op"]=="checkpoint":
-        scope(ROOT,body["proposal"],target)
-        return create(ROOT,private,backups,body,target,paired)
+        bundle=scope(ROOT,body["proposal"],target,allow_extended=extended())
+        requires_extended=any(c.binding.scope in {"REST","PYSCRIPT_CANDIDATE"} or c.binding.absent for c in bundle.candidates)
+        return create(ROOT,private,backups,body,target,lambda:paired() and (not requires_extended or extended()))
     need(request["op"] == "scalar" and exact(body,("action","call","public_key")),"REVISION_REQUEST_FIELDS")
     key=decode(body["public_key"],128)
     expected=enrollment(target,certificate_sha256(DATA/"tls/cert.pem"),pairing,digest(key))
@@ -121,7 +134,7 @@ def dispatch(parent,request,backups):
     if request["op"]=="scalar":
         from .scalar_writer import operate
         return operate(ROOT,private,target,key,mount,body["action"],body["call"],trusted,backups,
-                       lambda:json.loads((DATA/"options.json").read_text()).get("approved_source_ids",[]))
+                       lambda:json.loads((DATA/"options.json").read_text()).get("approved_source_ids",[]),extended)
     raise CandidateError("REVISION_REQUEST_FIELDS")
 
 def worker(pipe,parent):

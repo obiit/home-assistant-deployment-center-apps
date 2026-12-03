@@ -24,17 +24,17 @@ automation: !include_dir_merge_list automations
 template:
   - sensor:
       - name: Kitchen
-        state: "{{ states('sensor.kok_temperatur') }}"
+        state: "{{ states('sensor.hadc_ci_example_temperature') }}"
 """.strip()
                 + "\n",
                 encoding="utf-8",
             )
             (root / "lights.yaml").write_text(
-                "target:\n  entity_id: light.kok_tak\n",
+                "target:\n  entity_id: light.hadc_ci_example_ceiling\n",
                 encoding="utf-8",
             )
             (root / "automations" / "door.yaml").write_text(
-                "- trigger:\n    - platform: state\n      entity_id: binary_sensor.entredorr_oppning\n",
+                "- trigger:\n    - platform: state\n      entity_id: binary_sensor.hadc_ci_example_contact\n",
                 encoding="utf-8",
             )
             (root / "secrets.yaml").write_text(
@@ -79,9 +79,9 @@ template:
             self.assertIn(("configuration.yaml", "automations/door.yaml"), includes)
 
             candidates = {item["entity_id_candidate"] for item in inventory["entity_id_candidates"]}
-            self.assertIn("light.kok_tak", candidates)
-            self.assertIn("binary_sensor.entredorr_oppning", candidates)
-            self.assertIn("sensor.kok_temperatur", candidates)
+            self.assertIn("light.hadc_ci_example_ceiling", candidates)
+            self.assertIn("binary_sensor.hadc_ci_example_contact", candidates)
+            self.assertIn("sensor.hadc_ci_example_temperature", candidates)
             self.assertIn("sensor.demo_static", candidates)
             self.assertNotIn("homeassistant.core", candidates)
 

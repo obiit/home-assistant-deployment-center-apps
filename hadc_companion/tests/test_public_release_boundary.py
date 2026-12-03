@@ -19,12 +19,18 @@ class PublicReleaseBoundaryTests(unittest.TestCase):
             prepare.assert_not_called()
         validate_operations({"files":[{"operation":"EDIT_TEMPLATE_SCALARS"}]})
 
-    def test_broker_os_scope_does_not_allow_pyscript(self):
+    def test_broker_os_scope_limits_pyscript_to_direct_scripts(self):
         self.assertTrue(scope_path("hadc-managed/demo.yaml"))
-        self.assertFalse(scope_path("pyscript/example.py"))
-        self.assertFalse(scope_path("configuration.yaml"))
-        profile=(Path(__file__).resolve().parents[1]/"apparmor.txt").read_text()
-        self.assertNotIn("/homeassistant/pyscript/",profile)
+        self.assertTrue(scope_path("pyscript/example.py"))
+        for path in ("pyscript/apps/example.py","pyscript/modules/example.py","pyscript/.hidden.py","pyscript/../other.py","configuration.yaml","secrets.yaml"):
+            self.assertFalse(scope_path(path))
+        root=Path(__file__).resolve().parents[1]
+        reader,broker=(root/"apparmor.txt").read_text().split("  profile broker ",1)
+        self.assertNotIn("/homeassistant/pyscript/",reader)
+        self.assertIn("/homeassistant/pyscript/[a-z]*.py rwk,",broker)
+        self.assertNotIn("/homeassistant/pyscript/**",broker)
+        import yaml
+        self.assertIs(yaml.safe_load((root/"config.yaml").read_text())["options"]["enable_extended_file_adapters"],False)
 
     def test_only_scalar_revision_advertised_when_enrolled(self):
         ctx=SimpleNamespace(broker=True,backups=True,enable_file_checkpoint=True,

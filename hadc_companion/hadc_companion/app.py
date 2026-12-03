@@ -38,6 +38,7 @@ def load_options(data_root: Path) -> dict[str, int | bool | str]:
         "enable_installation_anchor": False,
         "enable_source_content_review": False,
         "enable_file_checkpoint": False,
+        "enable_extended_file_adapters": False,
         "file_writer_enrollment": "",
     }
     path = data_root / "options.json"
@@ -271,6 +272,9 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                                      "scalar_revision_v1": bool(self.server.context.broker) and self.server.context.enable_file_checkpoint and
                                      self.server.context.enable_local_source_review and self.server.context.enable_target_identity_probe and
                                      self.server.context.enable_source_content_review and self.server.context.backups is not None,
+                                     "scalar_revision_v2": bool(self.server.context.broker) and self.server.context.enable_file_checkpoint and
+                                     self.server.context.enable_local_source_review and self.server.context.enable_target_identity_probe and
+                                     self.server.context.enable_source_content_review and self.server.context.backups is not None,
                                      "target_file_checkpoint_v1": self.server.context.backups is not None and
                                      self.server.context.enable_local_source_review and self.server.context.enable_target_identity_probe and
                                      self.server.context.enable_source_content_review and self.server.context.enable_file_checkpoint,
@@ -445,15 +449,16 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 # Limit the actual serialized response, not only source bytes.
                 if len(json.dumps(result,ensure_ascii=False).encode("utf-8")) > 2*1024*1024:
                     raise ProbeError("SOURCE_REVIEW_RESPONSE_LIMIT")
-                self._json(HTTPStatus.OK,result)
+                status, reply = HTTPStatus.OK, result
             except ProbeError as exc:
-                self._error(HTTPStatus.CONFLICT,str(exc),"Target-bound local source review unavailable.")
+                status, reply = HTTPStatus.CONFLICT, {"error": {"code": str(exc), "message": "Target-bound local source review unavailable."}}
             except (ValueError,UnicodeError,RecursionError,TimeoutError):
-                self._error(HTTPStatus.BAD_REQUEST,"SOURCE_REVIEW_REQUEST_INVALID","Invalid source review request.")
+                status, reply = HTTPStatus.BAD_REQUEST, {"error": {"code": "SOURCE_REVIEW_REQUEST_INVALID", "message": "Invalid source review request."}}
             except Exception:
-                self._error(HTTPStatus.SERVICE_UNAVAILABLE,"SOURCE_REVIEW_UNAVAILABLE","Source review unavailable.")
+                status, reply = HTTPStatus.SERVICE_UNAVAILABLE, {"error": {"code": "SOURCE_REVIEW_UNAVAILABLE", "message": "Source review unavailable."}}
             finally:
                 context._source_review_lock.release()
+            self._json(status, reply)
             return
 
         if self.path in ("/api/v1/target-file-candidate-review", "/api/v1/target-file-adapter-review"):
@@ -481,7 +486,8 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 if self.path == "/api/v1/target-file-adapter-review":
                     from .adapter_policy import assess
                     try:
-                        scoped = assess(context.config_root, payload['proposal'], payload['target_sha256'], observed_entities=None)
+                        scoped = assess(context.config_root, payload['proposal'], payload['target_sha256'], observed_entities=None,
+                                        allow_extended=load_options(context.data_root)["enable_extended_file_adapters"] is True)
                         bindings = [(f['source_id_sha256'],f['original_sha256'],f['candidate_sha256']) for f in receipt['files']]
                         if bindings != [(f['source'],f['original'],f['candidate']) for f in scoped['files']]:
                             raise ProbeError('SCOPE_GRAPH_CHANGED')
@@ -489,7 +495,7 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                         code = 'SCOPED_STRUCTURE_OBSERVED'
                     except CandidateError as error:
                         if str(error) not in {'SCOPE_EXECUTABLE_OR_ADAPTER_UNQUALIFIED','SCOPE_INCLUDE_OWNER_UNPROVEN',
-                            'SCOPE_EDIT_UNQUALIFIED','SCOPE_TEMPLATE_EXPRESSION_UNQUALIFIED','SCOPE_GRAPH_INCOMPLETE'}:
+                            'SCOPE_EDIT_UNQUALIFIED','SCOPE_TEMPLATE_EXPRESSION_UNQUALIFIED','SCOPE_GRAPH_INCOMPLETE','SCOPE_EXTENDED_ADAPTERS_NOT_ENABLED'}:
                             raise
                         code, deps = str(error), []
                     receipt = {'candidate':receipt, 'policy':{'code':code, 'dependencies':deps, 'write_authorized':False}}
@@ -522,11 +528,14 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 op="scalar"
                 result=ctx.broker.call({"op":op,"target":body["target_sha256"],"token":token,"body":{k:body[k] for k in ("action","call","public_key")}})
                 if not ctx.state.verify_api_token(token):raise CandidateError("PAIRING_CHANGED")
-                self._json(HTTPStatus.OK,result)
+                status, reply = HTTPStatus.OK, result
             except (CandidateError,ProbeError) as e:
-                self._error(HTTPStatus.CONFLICT,str(e),"Read the revision history before acting.")
-            except Exception:self._error(HTTPStatus.CONFLICT,"REVISION_REQUEST_UNCONFIRMED","Read the revision history before acting.")
-            finally:ctx._source_review_lock.release()
+                status, reply = HTTPStatus.CONFLICT, {"error": {"code": str(e), "message": "Read the revision history before acting."}}
+            except Exception:
+                status, reply = HTTPStatus.CONFLICT, {"error": {"code": "REVISION_REQUEST_UNCONFIRMED", "message": "Read the revision history before acting."}}
+            finally:
+                ctx._source_review_lock.release()
+            self._json(status, reply)
             return
 
         if self.path in ("/api/v1/target-file-checkpoint", "/api/v1/target-file-history"):
@@ -565,13 +574,14 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                 else:
                     result = {"schema":"hadc.file-history.v1", "target":target, "operations":Journal(context.data_root).history(target)}
                 if not paired(): raise ProbeError("PAIRING_CHANGED")
-                self._json(HTTPStatus.OK, result)
+                status, reply = HTTPStatus.OK, result
             except (ProbeError, CandidateError) as exc:
-                self._error(HTTPStatus.CONFLICT, str(exc), "Verify the operation history before a new request.")
+                status, reply = HTTPStatus.CONFLICT, {"error": {"code": str(exc), "message": "Verify the operation history before a new request."}}
             except Exception:
-                self._error(HTTPStatus.SERVICE_UNAVAILABLE, "FILE_CHECKPOINT_UNAVAILABLE", "Verify the operation history.")
+                status, reply = HTTPStatus.SERVICE_UNAVAILABLE, {"error": {"code": "FILE_CHECKPOINT_UNAVAILABLE", "message": "Verify the operation history."}}
             finally:
                 context._source_review_lock.release()
+            self._json(status, reply)
             return
 
         if self.path == "/api/v1/target-file-backup-evidence":

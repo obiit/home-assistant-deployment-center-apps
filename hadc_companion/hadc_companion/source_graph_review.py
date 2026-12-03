@@ -209,9 +209,12 @@ def discover(root: Path) -> dict:
                     issue("INCLUDE_INVALID_NODE", path, line)
                     return
                 try:
-                    components(node.value)
+                    # HA directory include syntax permits a single trailing slash.
+                    # No path normalization for files, traversal or empty components.
+                    value=node.value if node.tag=="!include" else node.value.removesuffix("/")
+                    components(value)
                     parent = str(PurePosixPath(path).parent)
-                    target = node.value if parent == "." else parent + "/" + node.value
+                    target = value if parent == "." else parent + "/" + value
                     components(target)
                 except ScopeError:
                     issue("INCLUDE_PATH_POLICY_DENIED", path, line)

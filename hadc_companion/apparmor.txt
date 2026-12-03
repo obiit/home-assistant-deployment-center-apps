@@ -129,6 +129,8 @@ profile hadc_companion flags=(attach_disconnected,mediate_deleted) {
     /homeassistant/{rest,template,templates,sensors,sensor}.yaml rwk,
     /homeassistant/{rest,template,templates,sensors,hadc-managed}/{rest,template,templates,sensors,sensor}.yaml rwk,
     /homeassistant/hadc-managed/[a-z]*.yaml rwk,
+    /homeassistant/pyscript/[a-z]*.py rwk,
+    /homeassistant/pyscript/.hadc-stage-* rwk,
     /homeassistant/.hadc-stage-* rwk,
     /homeassistant/{rest,template,templates,sensors,hadc-managed}/.hadc-stage-* rwk,
   }
