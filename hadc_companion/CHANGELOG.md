@@ -1,3 +1,9 @@
+# 0.5.7 · samlad kvalificeringskandidat (ej publicerad)
+
+- Separat signerad filgruppshistorik, begränsade REST/Pyscript-revisioner och template CREATE/UPDATE i samma filgrupp.
+- Frånvarobevis, diskbudget och utökade lokala opt-in- och källkontroller.
+- Bibehållen slug och protokoll 1. I r1 korrigerades ett läslås. Krypterade SecureTar-arkiv, två arkitekturer, AppArmor och beständig signerad historik vid processuppgradering provades i labb. Installation och uppgradering genom Supervisor återstår.
+
 # 0.5.6 · intern utvecklingskandidat
 
 - Renodlat publikt källträd och generell validering av tillåtna operationer.

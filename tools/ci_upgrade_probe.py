@@ -10,7 +10,10 @@ import sys
 import tempfile
 import time
 
-OLD = 'ghcr.io/obiit/hadc-companion@sha256:f45af368d197b09ae4c5479fd37b22c9548e63711524bfbbe881d418b574c22e'
+OLD_IMAGES = (
+    ("0.2.0", "ghcr.io/obiit/hadc-companion@sha256:f45af368d197b09ae4c5479fd37b22c9548e63711524bfbbe881d418b574c22e"),
+    ("0.5.6", "ghcr.io/obiit/hadc-companion@sha256:c01161411593763d5735a6bc9056b35c2b05ff6439afcc3c65a08a06a5fbaa1e"),
+)
 PORT = 18093
 NAME = 'hadc-ci-upgrade'
 
@@ -72,13 +75,12 @@ def ready(version, access, pin=None):
     raise AssertionError('Container did not become healthy')
 
 
-def main():
-    image, version, mode = sys.argv[1:]
+def probe(image, version, mode, old_version, old_image):
     assert mode in ('read-only', 'isolated')
     isolated = mode == 'isolated'
     access = 'ISOLATED_READER_AND_BROKER' if isolated else 'READ_ONLY'
-    docker('pull', OLD)
-    assert docker('image', 'inspect', '-f', '{{index .Config.Labels "io.hass.version"}}', OLD) == '0.2.0'
+    docker('pull', old_image)
+    assert docker('image', 'inspect', '-f', '{{index .Config.Labels "io.hass.version"}}', old_image) == old_version
     with tempfile.TemporaryDirectory(prefix='.ci-upgrade-', dir=Path.cwd()) as temp:
         root = Path(temp) / 'supervisor'
         config = root / 'homeassistant'
@@ -92,8 +94,8 @@ def main():
         options.write_text(json.dumps({'scan_interval_minutes': 17, 'pairing_window_minutes': 10, 'max_file_size_kb': 2048}))
         original_options = options.read_bytes()
         try:
-            start(OLD, config, data)
-            pin = ready('0.2.0', 'READ_ONLY')
+            start(old_image, config, data)
+            pin = ready(old_version, 'READ_ONLY')
             logs = subprocess.check_output(['docker', 'logs', NAME], text=True, stderr=subprocess.STDOUT)
             code = re.search(r'PAIRING CODE: (\d{6})\b', logs)
             assert code is not None, 'No disposable pairing code'
@@ -106,7 +108,7 @@ def main():
             state = json.loads((data / 'state.json').read_text())
             assert state['api_token_sha256'] == hashlib.sha256(token.encode()).hexdigest()
             original_tls = {name: (data / 'tls' / name).read_bytes() for name in ('cert.pem', 'key.pem')}
-            print('PASS: immutable 0.2.0 image started and paired', flush=True)
+            print(f'PASS: immutable {old_version} image started and paired', flush=True)
             for phase in ('upgrade', 'restart'):
                 start(image, config, data, isolated)
                 ready(version, access, pin)
@@ -124,9 +126,15 @@ def main():
                 assert all(current[key] == state[key] for key in ('api_token_sha256', 'created_at', 'paired_at', 'data_schema_version'))
                 assert all((data / 'tls' / name).read_bytes() == value for name, value in original_tls.items())
                 assert options.read_bytes() == original_options and source.read_bytes() == original
-                print(f'PASS: {mode} {phase}, old token and TLS preserved, original data unchanged, writes disabled', flush=True)
+                print(f'PASS: {old_version} -> {version} {mode} {phase}, old token and TLS preserved, original data unchanged, writes disabled', flush=True)
         finally:
             stop()
+
+
+def main():
+    image, version, mode = sys.argv[1:]
+    for old_version, old_image in OLD_IMAGES:
+        probe(image, version, mode, old_version, old_image)
 
 
 if __name__ == '__main__':

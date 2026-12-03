@@ -42,11 +42,35 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# A signed absence identity is NOT the hash of empty file bytes. Every
+# caller must also bind the explicit presence state to its operation.
+CREATE_TEMPLATE_PATH = re.compile(r"hadc-managed/[a-z][a-z0-9_-]{0,63}\.yaml\Z",re.ASCII)
+ABSENCE_DOMAIN = b"HADC-FILE-ABSENT-v1\n"
+
+
+def absent_hash(source_id):
+    if not HEX.fullmatch(source_id):reject('SOURCE_PATH_DENIED')
+    return digest(ABSENCE_DOMAIN+source_id.encode('ascii'))
+
+
+def image_hash(source_id, data):
+    return absent_hash(source_id) if data is None else digest(data)
+
+
+def assert_absent(parent, name):
+    try:
+        os.stat(name,dir_fd=parent,follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    reject('CREATE_SOURCE_ALREADY_PRESENT')
+
+
 @dataclass(frozen=True)
 class SourceBinding:
     relative_path: str
     original_sha256: str
     scope: str
+    absent: bool = False
 
     def __post_init__(self):
         try:
@@ -57,6 +81,9 @@ class SourceBinding:
             reject('INVALID_ORIGINAL_HASH')
         if self.scope not in {'ROOT', 'REST', 'TEMPLATE', 'SENSOR', 'PYSCRIPT_CANDIDATE', 'PYSCRIPT', 'HOMEASSISTANT', 'PACKAGES', 'OTHER'}:
             reject('SOURCE_SCOPE_DENIED')
+        if self.absent and (self.scope != 'TEMPLATE' or not CREATE_TEMPLATE_PATH.fullmatch(self.relative_path) or
+                self.original_sha256 != absent_hash(digest((self.scope+'\n'+self.relative_path).encode()))):
+            reject('CREATE_SOURCE_BINDING_INVALID')
         if self.scope == 'PYSCRIPT_CANDIDATE':
             if not self.relative_path.startswith('pyscript/') or not self.relative_path.endswith('.py'):
                 reject('PYSCRIPT_SCOPE_MISMATCH')
@@ -104,7 +131,19 @@ class Candidate:
         }
 
 
-def _read(root: Path, binding: SourceBinding) -> bytes:
+def _read(root: Path, binding: SourceBinding) -> bytes | None:
+    if binding.absent:
+        from .source_graph_review import open_dir
+        try:
+            fd=os.open(root,DIR_FLAGS)
+            try:
+                parts=components(binding.relative_path)
+                parent=open_dir(fd,"/".join(parts[:-1]))
+                try:assert_absent(parent,parts[-1])
+                finally:os.close(parent)
+            finally:os.close(fd)
+        except (OSError,ScopeError):reject('CREATE_PARENT_UNPROVEN')
+        return None
     try:
         fd = os.open(root, DIR_FLAGS)
         try:

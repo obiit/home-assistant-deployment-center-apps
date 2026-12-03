@@ -18,6 +18,9 @@ configuration:
     name: Tillåt lokal förhandsvisning av källfragment
   enable_file_checkpoint:
     name: Verifierad fullbackup för filgranskning
+  enable_extended_file_adapters:
+    name: Aktivera utökade filadaptrar
+    description: Tillåt avgränsade REST- och Pyscript-revisioner efter separat lokal källregistrering och installationsgodkännande.
   file_writer_enrollment:
     name: Registreringskod för Windowsnyckel och mål
   approved_source_ids:

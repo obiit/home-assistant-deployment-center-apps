@@ -1,5 +1,7 @@
-# HADC Companion 0.5.6
+# HADC Companion 0.5.7
 
-Ordinarie app för inventering, målkorrelerad källgranskning och verifierad fullbackup. Appen använder slug `hadc_companion`. [Drift och utgivning](DOCS.md) · [Ändringslogg](CHANGELOG.md)
+Companion inventerar Home Assistant, läser godkända källor och verifierar fullbackup. Appens slug är `hadc_companion`. HADC 0.1.191.0 r1 använder version 0.5.7.
 
-Den publika kandidaten innehåller en avgränsad scalar-filadapter bakom lokal registrering och signerade förkontroller. Inga användningsspecifika recept eller specialskrivare ingår i produktionspaketet. Operationer utanför det stödda kontraktet avvisas. Skrivning ska inte aktiveras före kvalificering av Desktop-kontraktet och Supervisor-installationen.
+Den begränsade filadaptern kräver lokal registrering och signerade förkontroller. I kvalificeringslabbet passerade 158 Pythonfall, inklusive krypterad backup och selektiv återställning. Processuppgradering från 0.5.6 bevarade parning, TLS-identitet och signerad historik. Installation genom Supervisor återstår före beslut om drift.
+
+[Drift och utgivning](DOCS.md) · [Ändringslogg](CHANGELOG.md)

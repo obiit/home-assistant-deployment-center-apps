@@ -20,8 +20,8 @@ from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 from .file_checkpoint import Journal, utc, backup_scope
 from .file_bundle_review import canonical, prepare, hash_ok
-from .file_candidate_review import CandidateError, digest, _read
-from .file_exchange_rehearsal import _exchange, _read_at
+from .file_candidate_review import CandidateError, digest, _read, image_hash, assert_absent, CREATE_TEMPLATE_PATH
+from .file_exchange_rehearsal import _exchange, _read_at, _move_absent
 from .file_revision_vault import source_id
 from .source_content_review import graph_sha256
 from .source_graph_review import DIR_FLAGS, components, discover, open_dir
@@ -49,15 +49,54 @@ def file_properties(root, path):
         return [meta.st_uid,meta.st_gid,stat.S_IMODE(meta.st_mode)]
 
 
-def unchanged_context(before, after, expected):
+def presence(rows):
+    return [['ABSENT' if row[3] is None else 'PRESENT','ABSENT' if row[4] is None else 'PRESENT'] for row in rows]
+
+
+def plan_images_match(plan, rows):
+    states=presence(rows)
+    changed=any('ABSENT' in row for row in states)
+    return (plan.get('presence')==states if changed else 'presence' not in plan) and (
+        not changed or plan.get('schema')=='hadc.scoped-revision.v2' and 1<=len(rows)<=8 and
+        all((row[3] is not None and row[4] is not None) or
+            (row[2]=='TEMPLATE' and CREATE_TEMPLATE_PATH.fullmatch(row[1]) and
+             (row[3] is None)!=(row[4] is None)) for row in rows)) and (
+        [[row[0],image_hash(row[0],row[3]),image_hash(row[0],row[4])] for row in rows]==plan['files'])
+
+
+def creation_properties(root,path):
+    with ExitStack() as stack:
+        fd=os.open(root,DIR_FLAGS);stack.callback(os.close,fd)
+        parts=components(path);parent=open_dir(fd,'/'.join(parts[:-1]));stack.callback(os.close,parent)
+        assert_absent(parent,parts[-1])
+        st=os.fstat(parent)
+        # New files contain only screened non-secret configuration; keep
+        # mode restrictive and refuse unqualified ownership/group changes.
+        need(st.st_uid==os.geteuid(),'CREATE_PARENT_OWNER_UNSUPPORTED')
+        return [os.geteuid(),st.st_gid,0o640]
+
+
+def unchanged_context(before, after, expected, presence_changes=None):
     """Only the selected file lengths, hashes and parse status may change."""
+    changes=presence_changes or {}
     def projection(graph):
         rows=[]
-        for row in graph["files"]:
-            rows.append({k:v for k,v in row.items() if row["path"] not in expected or k not in {"size_bytes","sha256","syntax"}})
-        return {**graph,"files":rows}
+        for row in graph['files']:
+            if row['path'] in changes:continue
+            rows.append({k:v for k,v in row.items() if row['path'] not in expected or k not in {'size_bytes','sha256','syntax'}})
+        return {**graph,'files':rows,'includes':[e for e in graph['includes'] if e['to'] not in changes]}
+    for path,creating in changes.items():
+        full=after if creating else before
+        empty=before if creating else after
+        entries=[r for r in full['files'] if r['path']==path]
+        edges=[e for e in full['includes'] if e['to']==path]
+        if (len(entries)!=1 or entries[0]['scopes']!=['TEMPLATE'] or
+                len(edges)!=1 or edges[0]['from']!='configuration.yaml' or
+                edges[0]['tag']!='!include_dir_merge_list' or edges[0]['scope_candidate']!='TEMPLATE' or
+                any(r['path']==path for r in empty['files']) or any(e['to']==path for e in empty['includes'])):return False
     return (projection(before)==projection(after) and
-            {r["path"]:r["sha256"] for r in after["files"] if r["path"] in expected}==expected)
+            {r['path']:r['sha256'] for r in after['files'] if r['path'] in expected}==
+            {path:value for path,value in expected.items() if value is not None})
 
 def signature(key, prefix, wire, sig):
     need(isinstance(sig, bytes) and len(sig)==64, "REVISION_SIGNATURE_INVALID")
@@ -70,8 +109,8 @@ def signature(key, prefix, wire, sig):
 
 class ScopedRevision:
     def __init__(self, config_root, data_root, target, trusted_spki, *, file_policy=None, independent_sources=False):
-        # The new lineage contract is opt-in. The installed v1 broker does not
-        # select it until the Desktop consent/history path supports it.
+        # The production broker negotiates the lineage contract with Desktop
+        # and refuses changes to the mode of an existing target ledger.
         self.independent_sources = independent_sources
         self.file_policy = file_policy
         self.root, self.target, self.storage = config_root, target, data_root
@@ -133,7 +172,7 @@ class ScopedRevision:
                            "WHERE revision=? ORDER BY pos",(revision,)).fetchall()
             sources=[source for source,*_ in ops]
             scope_id=self.source_scope(sources)
-            need([[source,digest(old),digest(new)] for source,_,_,old,new,_ in ops]==plan["files"] and
+            need(plan_images_match(plan,[row[:5] for row in ops]) and
                  all(digest((scope+"\n"+path).encode())==source and state=="VERIFIED" for source,path,scope,_,_,state in ops) and
                  plan.get("source_scope")==scope_id and parent==plan.get("parent") and
                  parent==(heads[scope_id][0] if scope_id in heads else "0"*64),
@@ -187,7 +226,7 @@ class ScopedRevision:
         need(hash_ok(request) and request != previous["checkpoint"], "REVISION_FRESH_RECOVERY_BACKUP_REQUIRED")
         binding = {"request": request, "target": self.target, "proposal": previous["proposal"], "graph": graph,
                    "kind": "RESTORE", "parent": revision}
-        files = [{"source_id_sha256": source, "original_sha256": digest(current), "candidate_sha256": digest(old)}
+        files = [{"source_id_sha256": source, "original_sha256": image_hash(source,current), "candidate_sha256": image_hash(source,old)}
                  for source, path, scope, current, old in rows]
         originals = {row[1]:row[3] for row in rows}
         return backup_scope(self.root, self.storage, client, password, binding, files, originals, paired,
@@ -221,8 +260,10 @@ class ScopedRevision:
                 entries=[(f['source_id_sha256'], by_id[f['source_id_sha256']].binding.relative_path,
                           by_id[f['source_id_sha256']].binding.scope,_read(self.root, by_id[f['source_id_sha256']].binding),
                           by_id[f['source_id_sha256']].candidate_bytes) for f in receipt["files"]]
-                need(all(digest(row[3])==f['original_sha256'] and digest(row[4])==f['candidate_sha256']
-                         for row,f in zip(entries,receipt["files"],strict=True)), "REVISION_CHECKPOINT_CONTENT_MISMATCH")
+                need(all(image_hash(row[0],row[3])==f['original_sha256'] and image_hash(row[0],row[4])==f['candidate_sha256']
+                         for row,f in zip(entries,receipt['files'],strict=True)), 'REVISION_CHECKPOINT_CONTENT_MISMATCH')
+                need(all(row[3] is not None for row in entries) or self.independent_sources,
+                     'CREATE_REQUIRES_SCOPED_EXTENDED_ADAPTER')
                 # YAML first. The Pyscript file is last because HA may load it immediately.
                 entries.sort(key=lambda row:(row[2]=="PYSCRIPT_CANDIDATE",row[0]))
                 graph=b.graph_sha256
@@ -233,7 +274,7 @@ class ScopedRevision:
                     need(global_head is None or graph==global_head[1],"REVISION_SOURCE_GRAPH_DRIFT")
                     if head:
                         prior=json.loads(db.execute("SELECT plan FROM revisions WHERE id=?",(head[0],)).fetchone()[0])
-                        need({row[0]:digest(row[3]) for row in entries}=={source:new for source,_,new in prior["files"]},
+                        need({row[0]:image_hash(row[0],row[3]) for row in entries}=={source:new for source,_,new in prior["files"]},
                              "REVISION_SOURCE_LINEAGE_DRIFT")
             else:
                 if self.independent_sources:
@@ -246,18 +287,20 @@ class ScopedRevision:
                 graph, entries, previous = self.restore_sources(head[0], proposal)
                 need(receipt.get("kind") == "RESTORE" and receipt.get("parent") == head[0] and
                      previous["checkpoint"] != checkpoint and receipt["graph"] == graph and
-                     receipt["files"] == [{"source_id_sha256": row[0], "original_sha256": digest(row[3]),
-                                          "candidate_sha256": digest(row[4])} for row in entries],
+                     receipt["files"] == [{"source_id_sha256": row[0], "original_sha256": image_hash(row[0],row[3]),
+                                          "candidate_sha256": image_hash(row[0],row[4])} for row in entries],
                      "REVISION_FRESH_RECOVERY_BACKUP_REQUIRED")
             need(not db.execute("SELECT 1 FROM revisions WHERE target=? AND json_extract(plan,'$.checkpoint')=?",
                                 (self.target,checkpoint)).fetchone(), "REVISION_CHECKPOINT_CONSUMED")
-        properties=[file_properties(self.root,r[1]) for r in entries]
+        properties=[creation_properties(self.root,r[1]) if r[3] is None else file_properties(self.root,r[1]) for r in entries]
+        changes=presence(entries)
         need(context is None or hash_ok(context), "REVISION_CONTEXT_INVALID")
         return ({"schema":"hadc.scoped-revision.v2" if self.independent_sources else "hadc.scoped-revision.v1",
                  **({"source_scope":self.source_scope([r[0] for r in entries])} if self.independent_sources else {}),**({"context":context} if context is not None else {}),"metadata":properties,"kind":kind,"nonce":secrets.token_hex(32),"expires":int(time.time())+240,
                  "key":self.key_hash,"target":self.target,"checkpoint":checkpoint,"archive":receipt["archive_sha256"],
                  "proposal":receipt["proposal"],"graph":graph,"parent":head[0] if head else "0"*64,
-                 "files":[[r[0],digest(r[3]),digest(r[4])] for r in entries]}, entries)
+                 **({'presence':changes} if any('ABSENT' in row for row in changes) else {}),
+                 "files":[[r[0],image_hash(r[0],r[3]),image_hash(r[0],r[4])] for r in entries]}, entries)
 
     def _event(self, db, revision, step, position=-1):
         db.execute("INSERT INTO revision_events VALUES(?,?,?,?)",(revision,utc(),step,position))
@@ -282,12 +325,15 @@ class ScopedRevision:
                 parts=components(path)
                 parent=open_dir(root_fd,"/".join(parts[:-1]))
                 stack.callback(os.close,parent)
-                actual,st=_read_at(parent,parts[-1])
-                need(actual==old and st.st_uid==os.geteuid() and not st.st_mode & 0o7000, "REVISION_SOURCE_OR_METADATA_DRIFT")
-                fd=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW,dir_fd=parent)
-                try: need(not os.listxattr(fd),"REVISION_XATTR_UNSUPPORTED")
-                finally: os.close(fd)
-                locations.append((parent,parts[-1],st,".hadc-stage-"+secrets.token_hex(20)))
+                if old is None:
+                    assert_absent(parent,parts[-1]);st=None
+                else:
+                    actual,st=_read_at(parent,parts[-1])
+                    need(actual==old and st.st_uid==os.geteuid() and not st.st_mode & 0o7000, 'REVISION_SOURCE_OR_METADATA_DRIFT')
+                    fd=os.open(parts[-1],os.O_RDONLY|os.O_NOFOLLOW,dir_fd=parent)
+                    try: need(not os.listxattr(fd),'REVISION_XATTR_UNSUPPORTED')
+                    finally: os.close(fd)
+                locations.append((parent,parts[-1],st,'.hadc-stage-'+secrets.token_hex(20)))
             initial_graph=discover(self.root)
             need(graph_sha256(initial_graph)==signed["graph"],"REVISION_SOURCE_GRAPH_DRIFT")
             db.execute("BEGIN IMMEDIATE")
@@ -320,38 +366,60 @@ class ScopedRevision:
                         check_fd=open_dir(root_fd,"/".join(components(path)[:-1]))
                         try:return os.path.samestat(os.fstat(parent),os.fstat(check_fd))
                         finally:os.close(check_fd)
-                    need(parent_matches() and file_properties(self.root,path)==signed["metadata"][pos],
-                         "REVISION_DIRECTORY_OR_METADATA_CHANGED")
-                    fd=os.open(stage,os.O_WRONLY|os.O_NOFOLLOW|os.O_EXCL|os.O_CREAT,0o600,dir_fd=parent)
-                    with os.fdopen(fd,"wb") as f:
-                        f.write(new);f.flush()
-                        need(os.fstat(fd).st_gid==st.st_gid,"REVISION_GROUP_CHANGED")
-                        os.fchmod(fd,stat.S_IMODE(st.st_mode));os.fsync(fd)
-                    staged,new_st=_read_at(parent,stage)
-                    current,old_st=_read_at(parent,name)
-                    need(staged==new and current==old and identity(st)==identity(old_st) and parent_matches(),
-                         "REVISION_DRIFT_BEFORE_EXCHANGE")
+                    meta=signed['metadata'][pos]
+                    need(parent_matches() and (creation_properties(self.root,path) if old is None else file_properties(self.root,path))==meta,
+                         'REVISION_DIRECTORY_OR_METADATA_CHANGED')
+                    if new is not None:
+                        fd=os.open(stage,os.O_WRONLY|os.O_NOFOLLOW|os.O_EXCL|os.O_CREAT,0o600,dir_fd=parent)
+                        with os.fdopen(fd,'wb') as f:
+                            f.write(new);f.flush()
+                            need(os.fstat(fd).st_gid==meta[1] and os.fstat(fd).st_uid==meta[0],'REVISION_GROUP_CHANGED')
+                            os.fchmod(fd,meta[2]);os.fsync(fd)
+                        staged,new_st=_read_at(parent,stage)
+                        need(staged==new,'REVISION_DRIFT_BEFORE_EXCHANGE')
+                    else:
+                        # RESTORE of CREATE: move the exact created file to a
+                        # private staging name instead of blindly unlinking it.
+                        assert_absent(parent,stage)
+                    if old is None:assert_absent(parent,name)
+                    else:
+                        current,old_st=_read_at(parent,name)
+                        need(current==old and identity(st)==identity(old_st),'REVISION_DRIFT_BEFORE_EXCHANGE')
+                    need(parent_matches(),'REVISION_DRIFT_BEFORE_EXCHANGE')
                     os.fsync(parent)
                     db.execute("UPDATE revision_files SET status='DISPATCHED' WHERE revision=? AND pos=?",(revision,pos))
-                    self._event(db,revision,"EXCHANGE_INTENT",pos)
-                    if before_exchange: before_exchange(pos)
-                    need(authorized is None or authorized(), "REVISION_AUTHORITY_CHANGED")
-                    _exchange(parent,name,stage);os.fsync(parent)
-                    displaced,previous_st=_read_at(parent,stage)
-                    current,current_st=_read_at(parent,name)
-                    need(parent_matches() and displaced==old and os.path.samestat(previous_st,st) and
-                         current==new and os.path.samestat(current_st,new_st),"REVISION_EXCHANGE_OUTCOME_CONFLICT")
+                    self._event(db,revision,'CREATE_INTENT' if old is None else 'REMOVE_CREATED_INTENT' if new is None else 'EXCHANGE_INTENT',pos)
+                    if before_exchange:before_exchange(pos)
+                    need(authorized is None or authorized(),'REVISION_AUTHORITY_CHANGED')
+                    if old is None:_move_absent(parent,stage,name)
+                    elif new is None:_move_absent(parent,name,stage)
+                    else:_exchange(parent,name,stage)
+                    os.fsync(parent)
+                    if old is not None:
+                        displaced,previous_st=_read_at(parent,stage)
+                        need(displaced==old and os.path.samestat(previous_st,st),'REVISION_EXCHANGE_OUTCOME_CONFLICT')
+                    else:assert_absent(parent,stage)
+                    if new is None:assert_absent(parent,name)
+                    else:
+                        current,current_st=_read_at(parent,name)
+                        need(current==new and os.path.samestat(current_st,new_st),'REVISION_EXCHANGE_OUTCOME_CONFLICT')
+                    need(parent_matches(),'REVISION_EXCHANGE_OUTCOME_CONFLICT')
                     db.execute("UPDATE revision_files SET status='VERIFIED' WHERE revision=? AND pos=?",(revision,pos))
-                    self._event(db,revision,"FILE_READBACK_VERIFIED",pos)
-                    # Journal retains original bytes and mode; a displaced concurrent edit is never deleted on conflict.
-                    os.unlink(stage,dir_fd=parent);os.fsync(parent)
+                    self._event(db,revision,'FILE_READBACK_VERIFIED',pos)
+                    # The exact displaced image remains in the durable journal.
+                    # On conflict do not delete any stage or retry.
+                    if old is not None:os.unlink(stage,dir_fd=parent);os.fsync(parent)
                 for _ in range(2):
-                    for row,(parent,name,st,stage) in zip(rows,locations,strict=True):
-                        val,meta=_read_at(parent,name)
-                        need(val==row[4] and (meta.st_mode,meta.st_uid,meta.st_gid)==(st.st_mode,st.st_uid,st.st_gid),
-                             "REVISION_FINAL_READBACK_FAILED")
+                    for pos,(row,(parent,name,st,stage)) in enumerate(zip(rows,locations,strict=True)):
+                        if row[4] is None:assert_absent(parent,name)
+                        else:
+                            val,meta=_read_at(parent,name)
+                            need(val==row[4] and [meta.st_uid,meta.st_gid,stat.S_IMODE(meta.st_mode)]==signed['metadata'][pos],
+                                 'REVISION_FINAL_READBACK_FAILED')
                 final_graph=discover(self.root)
-                need(unchanged_context(initial_graph,final_graph,{r[1]:digest(r[4]) for r in rows}),"REVISION_OTHER_SOURCE_CHANGED")
+                presence_changes={r[1]:r[3] is None for r in rows if r[3] is None or r[4] is None}
+                need(unchanged_context(initial_graph,final_graph,{r[1]:None if r[4] is None else digest(r[4]) for r in rows},presence_changes),
+                     'REVISION_OTHER_SOURCE_CHANGED')
                 need(authorized is None or authorized(), "REVISION_AUTHORITY_CHANGED")
                 graph=graph_sha256(final_graph)
                 self._event(db,revision,"ALL_FILE_BYTES_VERIFIED")
@@ -372,12 +440,13 @@ class ScopedRevision:
             plan=json.loads(wire)
             need(digest(EXECUTE+wire)==revision and plan["target"]==self.target,"REVISION_INTEGRITY_FAILED")
             ops=db.execute("SELECT source,previous,desired,status,path,scope FROM revision_files WHERE revision=? ORDER BY pos",(revision,)).fetchall()
-            need([[s,digest(o),digest(n)] for s,o,n,_,_,_ in ops]==plan["files"] and
+            need(plan_images_match(plan,[(s,path,scope,o,n) for s,o,n,_,path,scope in ops]) and
                  all(digest((scope+"\n"+path).encode())==s for s,_,_,_,path,scope in ops),"REVISION_PREIMAGE_INTEGRITY_FAILED")
             if plan.get("schema")=="hadc.scoped-revision.v2":
                 need(plan.get("source_scope")==self.source_scope([s for s,*_ in ops]),"REVISION_LINEAGE_INTEGRITY_FAILED")
             events=db.execute("SELECT at,step,position FROM revision_events WHERE revision=? ORDER BY rowid",(revision,)).fetchall()
             return {"revision":revision,"kind":plan["kind"],"status":status if status=="FILES_VERIFIED" else "MANUAL_HOLD",
                     "fault":fault,"checkpoint":plan["checkpoint"],"archive":plan["archive"],"parent":plan["parent"],
-                    "files":[{"source":s,"original":digest(o),"candidate":digest(n),"status":state} for s,o,n,state,_,_ in ops],
+                    **({"source_scope":plan["source_scope"]} if plan.get("schema")=="hadc.scoped-revision.v2" else {}),
+                    "files":[{"source":s,"original":image_hash(s,o),"candidate":image_hash(s,n),"status":state} for s,o,n,state,_,_ in ops],
                     "events":events,"ha_activation_verified":False,"automatic_retry":False}

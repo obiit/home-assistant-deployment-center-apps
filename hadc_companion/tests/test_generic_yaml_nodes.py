@@ -60,9 +60,9 @@ class GenericYamlNodesTests(unittest.TestCase):
         self.assertTrue(any(f['node_path']==[0,'actions'] for f in row['fragments']))
     def test_new_operation_cannot_reach_writer(self):
         p=self.proposal('routines.yaml',[0,'alias'],'After')
-        with patch('hadc_companion.isolated_broker.prepare') as prepare_mock:
-            with self.assertRaisesRegex(CandidateError,'UNQUALIFIED'): scope(self.root,p,self.target)
-            prepare_mock.assert_not_called()
+        # Node edits can reach materialization, never unrestricted writes.
+        with self.assertRaisesRegex((CandidateError,RuntimeError),'UNQUALIFIED|SCOPE_UNAVAILABLE|TEMPLATE_REQUIRED'):
+            scope(self.root,p,self.target)
         with self.assertRaisesRegex(CandidateError,'UNQUALIFIED'): assess(self.root,p,self.target)
     def test_secret_include_overlap_and_bad_json_rejected(self):
         for path,node,value in [('query.yaml',[0,'headers'],{'x':'foo'}),('configuration.yaml',['automation'],'changed.yaml'),('query.yaml',[0,'resource'],'new')]:

@@ -18,6 +18,9 @@ configuration:
     name: Preview local source fragments
   enable_file_checkpoint:
     name: Verified full backup for file review
+  enable_extended_file_adapters:
+    name: Enable extended file adapters
+    description: Allow bounded REST and Pyscript revisions after separate local source enrollment and installation approval.
   file_writer_enrollment:
     name: Desktop and target enrollment code
   approved_source_ids:
