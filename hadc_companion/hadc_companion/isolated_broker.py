@@ -49,7 +49,8 @@ def scope(root,proposal,target,allow_extended=False):
         if op["operation"] in {"REPLACE_YAML_NODES","REPLACE_PYSCRIPT"}:
             need((op["operation"]=="REPLACE_YAML_NODES" and c.binding.scope in {"TEMPLATE","REST"}) or
                  (op["operation"]=="REPLACE_PYSCRIPT" and c.binding.scope=="PYSCRIPT_CANDIDATE"),"SCOPE_TEMPLATE_REQUIRED")
-            source_effects(c.binding.relative_path,c.binding.scope,_read(root,c.binding),c.candidate_bytes)
+            effects=source_effects(c.binding.relative_path,c.binding.scope,_read(root,c.binding),c.candidate_bytes)
+            need(not any(row[2]=="absent" for row in effects),"SCOPE_REST_REMOVE_REQUIRES_RESTORE")
     return bundle
 
 def attr():

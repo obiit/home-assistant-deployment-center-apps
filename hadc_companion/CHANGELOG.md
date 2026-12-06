@@ -1,4 +1,20 @@
-# 0.5.7 · samlad kvalificeringskandidat (ej publicerad)
+# 0.5.8 · privat kvalificeringskandidat
+
+Fryst checkpoint 24 för leverans A. Publicerad föregångare är 0.5.7.
+
+- Befintliga Pyscript-moduler kan publicera avgränsade typade listor och attribut med `new_attributes`. Klienten efterläser hela attributordlistan även när huvudvärdet är oförändrat.
+- REST-adaptern kan granska avgränsade sensorändringar i ett befintligt GET- eller GraphQL-block. Läsadress, metod och förfrågan bevaras vid installation och återställning.
+- Den lokala standardinställningen för skrivning, separat registrering, backup och signerad historik gäller fortsatt.
+
+## Tidigare anteckningar från utvecklingen av denna kandidat
+
+- Avgränsade terminala if/else-block i befintliga Pyscript-hjälpfunktioner och publicerare normaliseras till samma signerade binära effekter; båda grenarna kontrolleras, inklusive identisk ordnad uppsättning publiceringar och lokala värden. Specialtillstånd och numeriskt tvetydiga binära textvärden avvisas. Ingen generell exekvering eller ny skrivauktoritet.
+
+- Befintliga Pyscript-publicerare kan använda avgränsade rena hjälpfunktioner och binära villkorsvärden. Befintliga template-sensorer och kvalificerad template CREATE kan använda motsvarande tvågrensvärden. Ingen generell exekveringsrätt.
+- Dubblettkontroll för berörda template-/REST-identiteter omfattar även observerade root-/package-källor. Lokala scope-, backup-, signerings- och efterkontrollgrindar kvarstår.
+- Nya binära effekter kräver en klient som förstår båda grenarna. Fullständig SecureTar-, Desktop-, Supervisor- och Pyscript-/HA-runtime-kvalificering återstår. Inga ändrade OS-rättigheter eller standardspärrar.
+
+# 0.5.7 · publicerad föregångare
 
 - Separat signerad filgruppshistorik, begränsade REST/Pyscript-revisioner och template CREATE/UPDATE i samma filgrupp.
 - Frånvarobevis, diskbudget och utökade lokala opt-in- och källkontroller.

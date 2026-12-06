@@ -328,6 +328,97 @@ class ScalarWriterLineageTests(unittest.TestCase):
                      'original_sha256':digest(path.read_bytes()),'source_text':source}]
         return p
 
+    def test_rest_append_signed_apply_and_selective_restore(self):
+        self._rest_append_roundtrip(False)
+
+    def test_graphql_append_signed_apply_and_selective_restore(self):
+        self._rest_append_roundtrip(True)
+
+    def _rest_append_roundtrip(self,graphql):
+        from hadc_companion.adapter_policy import REST_APPEND_POLICY, REST_GRAPHQL_APPEND_POLICY
+        original_sensor={'name':'Reading','unique_id':'external_reading',
+                         'value_template':'{{ value_json.temperature }}','json_attributes':['temperature','humidity']}
+        added={'name':'Reading doubled','unique_id':'new_reading',
+               'value_template':'{{ value_json.temperature | float(0) * 2 }}','json_attributes':['temperature']}
+        if graphql:
+            original_sensor.update(value_template='{{ value_json.data.viewer.homes[0].price }}',json_attributes=['data'])
+            added.update(value_template='{{ value_json.data.viewer.homes[0].price | float(0) * 2 }}',json_attributes=['data'])
+        path=self.add_rest(original_sensor['value_template'])
+        with path.open('a') as f:f.write('      json_attributes: '+json.dumps(original_sensor['json_attributes'])+'\n')
+        if graphql:
+            request=json.dumps({'query':'query Reading { viewer { homes { price } } }'})
+            path.write_text(path.read_text().replace('method: GET','method: POST\n  payload: '+json.dumps(request)).replace('  headers:\n','  headers:\n    Content-Type: application/json\n'))
+        original=path.read_bytes()
+        p=self.rest_proposal(path,[0,'sensor'],[original_sensor,added])
+        receipt=prepare(self.root,p,self.target).report()['files'][0]
+        self.assertEqual(receipt['policy_status'],REST_GRAPHQL_APPEND_POLICY if graphql else REST_APPEND_POLICY)
+        self.backup(p,'1'*64); req={'proposal':p,'kind':'APPLY','checkpoint':'1'*64}
+        expected=[['rest:new_reading','absent','r|data.viewer.homes.0.price|multiply|2' if graphql else 'r|temperature|multiply|2']]
+        with self.assertRaisesRegex(Exception,'CREATE_REQUIRES_SCOPED_EXTENDED_ADAPTER'):
+            self.invoke('plan',req,False)
+        self.approved.remove(p['files'][0]['source_id_sha256'])
+        with self.assertRaisesRegex(Exception,'SCOPE_OPERATION_NOT_ENROLLED'):
+            self.invoke('plan',req)
+        self.approved.append(p['files'][0]['source_id_sha256'])
+        plan=self.invoke('plan',req)
+        self.assertEqual(plan['effects'],expected)
+        self.assertNotIn('presence',json.loads(base64.b64decode(plan['wire'])))
+        applied=self.apply(req);self.assertEqual(applied['status'],'FILES_VERIFIED');self.assertFalse(applied['ha_activation_verified'])
+        self.assertEqual(path.read_bytes().split(b'  sensor:')[0],original.split(b'  sensor:')[0])
+        self.assertIn(b'new_reading',path.read_bytes())
+        # A proposed DELETE is not a signed inverse of the actual APPLY.
+        deletion=self.rest_proposal(path,[0,'sensor'],[original_sensor])
+        from hadc_companion.adapter_policy import assess
+        with self.assertRaisesRegex(Exception,'SCOPE_REST_REMOVE_REQUIRES_RESTORE'):
+            assess(self.root,deletion,self.target,self.approved,allow_extended=True)
+        self.backup(deletion,'4'*64)
+        with self.assertRaisesRegex(Exception,'SCOPE_REST_REMOVE_REQUIRES_RESTORE'):
+            self.invoke('plan',{'proposal':deletion,'kind':'APPLY','checkpoint':'4'*64})
+        _,later=self.install('alpha','2'*64);other=self.paths['alpha'].read_bytes()
+        self.invoke('recovery-backup',{'request':'3'*64,'parent':applied['revision'],'proposal':p,'password':self.password})
+        restore={'proposal':p,'kind':'RESTORE','checkpoint':'3'*64}
+        self.assertEqual(self.invoke('plan',restore)['effects'],[[expected[0][0],expected[0][2],expected[0][1]]])
+        self.assertEqual(self.apply(restore)['status'],'FILES_VERIFIED')
+        self.assertEqual(path.read_bytes(),original);self.assertEqual(self.paths['alpha'].read_bytes(),other)
+        self.assertTrue(self.invoke('history',{})['revisions'][0]['head_sources_match'])
+
+    def test_rest_append_admission_boundary(self):
+        from hadc_companion.adapter_policy import assess,yaml_node_effects,REST_APPEND_POLICY
+        from hadc_companion.file_candidate_review import CandidateError
+        sensor={'name':'Reading','unique_id':'external_reading','value_template':'{{ value_json.temperature }}','json_attributes':['temperature']}
+        new={'name':'New','unique_id':'new_reading','value_template':'{{ value_json.temperature }}','json_attributes':['temperature']}
+        path=self.add_rest(sensor['value_template'])
+        with path.open('a') as f:f.write('      json_attributes: [temperature]\n')
+        original=path.read_bytes()
+        p=self.rest_proposal(path,[0,'sensor'],[sensor,new])
+        with self.assertRaisesRegex(CandidateError,'SCOPE_EXTENDED_ADAPTERS_NOT_ENABLED'):
+            assess(self.root,p,self.target,self.approved,allow_extended=False)
+        report=assess(self.root,p,self.target,self.approved,allow_extended=True)
+        self.assertTrue(report['in_local_scope']);self.assertFalse(report['write_authorized'])
+        for replacement in ([new,sensor], [{**sensor,'name':'Changed'},new], [sensor,new,{**new,'unique_id':'another'}],
+                            [sensor,{**new,'unique_id':'external_reading'}],
+                            [sensor,{**new,'value_template':'{{ value_json.humidity }}','json_attributes':['humidity']}],
+                            [sensor,{**new,'json_attributes':['temperature','humidity']}],
+                            [sensor,{**new,'value_template':'{{ value_json.temperature | int }}'}],
+                            [sensor,{**new,'device_class':'temperature'}]):
+            with self.subTest(replacement=replacement):
+                proposal=self.rest_proposal(path,[0,'sensor'],replacement)
+                with self.assertRaises(CandidateError):assess(self.root,proposal,self.target,self.approved,allow_extended=True)
+        candidate=prepare(self.root,p,self.target).candidates[0].candidate_bytes
+        for before,after in ((original.replace(b'GET',b'POST'),candidate.replace(b'GET',b'POST')),
+                             (original.replace(b'https://',b'http://'),candidate.replace(b'https://',b'http://')),
+                             (original.replace(b'  method: GET',b'  payload: sample\n  method: GET'),candidate.replace(b'  method: GET',b'  payload: sample\n  method: GET')),
+                             (original.replace(b'  method: GET',b'  verify_ssl: false\n  method: GET'),candidate.replace(b'  method: GET',b'  verify_ssl: false\n  method: GET')),
+                             (original,candidate.replace(b'example.invalid',b'other.invalid'))):
+            with self.assertRaises(CandidateError):yaml_node_effects(before,after,'REST')
+        # An unrelated YAML unique_id cannot be mistaken for absent identity.
+        (self.root/'other.yaml').write_text('- unique_id: new_reading\n')
+        (self.root/'configuration.yaml').write_text((self.root/'configuration.yaml').read_text()+'sensor: !include other.yaml\n')
+        p=self.rest_proposal(path,[0,'sensor'],[sensor,new])
+        with self.assertRaisesRegex(CandidateError,'SCOPE_RUNTIME_IDENTITY_UNCONFIRMED'):
+            assess(self.root,p,self.target,self.approved,allow_extended=True)
+        self.assertEqual(path.read_bytes(),original)
+
     def test_rest_numeric_update_and_selective_restore(self):
         path=self.add_rest();old=path.read_bytes()
         p=self.rest_proposal(path,[0,'sensor',0,'value_template'],'{{ 3 }}')
@@ -341,6 +432,117 @@ class ScalarWriterLineageTests(unittest.TestCase):
         restore={'proposal':p,'kind':'RESTORE','checkpoint':'2'*64}
         self.assertEqual(self.invoke('plan',restore)['effects'],[['rest:external_reading','n|3','n|2']])
         self.assertEqual(self.apply(restore)['status'],'FILES_VERIFIED');self.assertEqual(path.read_bytes(),old)
+
+    def test_rest_response_witness_signed_apply_and_selective_restore(self):
+        expression="{{ value_json.temperature }}"
+        path=self.add_rest(expression)
+        with path.open('a') as f:f.write('      json_attributes: [temperature, humidity]\n')
+        original=path.read_bytes()
+        p=self.rest_proposal(path,[0,'sensor',0,'value_template'],"{{ value_json['temperature'] | float(0) * 2 }}")
+        self.backup(p,'1'*64); req={'proposal':p,'kind':'APPLY','checkpoint':'1'*64}
+        expected=[['rest:external_reading','r|temperature|identity|0','r|temperature|multiply|2']]
+        plan=self.invoke('plan',req)
+        self.assertEqual(plan['effects'],expected)
+        applied=self.apply(req)
+        self.assertEqual(applied['status'],'FILES_VERIFIED');self.assertFalse(applied['ha_activation_verified'])
+        self.assertIn(b'json_attributes: [temperature, humidity]',path.read_bytes())
+        self.assertIn(b'Authorization: !secret rest_credential',path.read_bytes())
+        _,later=self.install('alpha','2'*64);other=self.paths['alpha'].read_bytes()
+        self.invoke('recovery-backup',{'request':'3'*64,'parent':applied['revision'],'proposal':p,'password':self.password})
+        restore={'proposal':p,'kind':'RESTORE','checkpoint':'3'*64}
+        self.assertEqual(self.invoke('plan',restore)['effects'],[[expected[0][0],expected[0][2],expected[0][1]]])
+        self.assertEqual(self.apply(restore)['status'],'FILES_VERIFIED')
+        self.assertEqual(path.read_bytes(),original);self.assertEqual(self.paths['alpha'].read_bytes(),other)
+        self.assertEqual(self.paths['beta'].read_bytes(),self.originals['beta'])
+
+    def test_nested_rest_witness_signed_apply_and_selective_restore(self):
+        expression="{{ value_json.data.viewer.homes[0].currentSubscription.priceInfo.current.total }}"
+        path=self.add_rest(expression)
+        with path.open('a') as f:f.write('      json_attributes: [data, humidity]\n')
+        original=path.read_bytes()
+        p=self.rest_proposal(path,[0,'sensor',0,'value_template'],"{{ value_json['data'].viewer.homes[0].currentSubscription['priceInfo'].current.total | float(0) * 2 }}")
+        self.backup(p,'1'*64); req={'proposal':p,'kind':'APPLY','checkpoint':'1'*64}
+        expected=[['rest:external_reading','r|data.viewer.homes.0.currentSubscription.priceInfo.current.total|identity|0','r|data.viewer.homes.0.currentSubscription.priceInfo.current.total|multiply|2']]
+        plan=self.invoke('plan',req)
+        self.assertEqual(plan['effects'],expected)
+        applied=self.apply(req)
+        self.assertEqual(applied['status'],'FILES_VERIFIED');self.assertFalse(applied['ha_activation_verified'])
+        self.assertIn(b'json_attributes: [data, humidity]',path.read_bytes())
+        self.assertIn(b'Authorization: !secret rest_credential',path.read_bytes())
+        _,later=self.install('alpha','2'*64);other=self.paths['alpha'].read_bytes()
+        self.invoke('recovery-backup',{'request':'3'*64,'parent':applied['revision'],'proposal':p,'password':self.password})
+        restore={'proposal':p,'kind':'RESTORE','checkpoint':'3'*64}
+        self.assertEqual(self.invoke('plan',restore)['effects'],[[expected[0][0],expected[0][2],expected[0][1]]])
+        self.assertEqual(self.apply(restore)['status'],'FILES_VERIFIED')
+        self.assertEqual(path.read_bytes(),original);self.assertEqual(self.paths['alpha'].read_bytes(),other)
+        self.assertEqual(self.paths['beta'].read_bytes(),self.originals['beta'])
+
+    def test_rest_response_witness_policy_boundary(self):
+        from hadc_companion.adapter_policy import yaml_node_effects,effect_dependencies
+        path=self.add_rest("{{ value_json['temperature'] | float(0) }}")
+        with path.open('a') as f:f.write('      json_attributes: [temperature, humidity]\n')
+        old=path.read_bytes();new=old.replace(b'float(0)',b'float(0) - 0.25')
+        effect=[['rest:external_reading','r|temperature|identity|0','r|temperature|subtract|0.25']]
+        self.assertEqual(yaml_node_effects(old,new,'REST'),effect)
+        self.assertEqual(yaml_node_effects(new,old,'REST'),[[effect[0][0],effect[0][2],effect[0][1]]])
+        self.assertEqual(effect_dependencies(effect),set())
+        # Ordinary dotted or quoted root access is allowed, but a change of
+        # syntax alone is not a distinguishing runtime effect.
+        for form in ("{{ value_json.temperature }}",'{{ value_json["temperature"] }}',"{{ value_json['temperature'] }}"):
+            alternate=old.replace(json.dumps("{{ value_json['temperature'] | float(0) }}").encode(),json.dumps(form).encode())
+            self.assertEqual(yaml_node_effects(alternate,new,'REST'),effect)
+            with self.assertRaises(CandidateError):yaml_node_effects(alternate,old,'REST')
+        for candidate in (old.replace(b'float(0)',b'float(0) + 0'),old.replace(b'float(0)',b'float(0) * 1'),
+                          new.replace(b"['temperature']",b"['humidity']"),new.replace(b'float(0)',b'int(0)'),
+                          new.replace(b'float(0)',b'float(0) * 2 + 1'),new.replace(b'float(0)',b'float(0) / 2'),
+                          new.replace(b"['temperature']",b"['temperature']['value']"),
+                          new.replace(b'json_attributes: [temperature, humidity]',b'json_attributes: [temperature]'),
+                          new.replace(b'method: GET',b'method: POST'),new.replace(b'rest_credential',b'other_credential'),
+                          new.replace(b'example.invalid/data',b'example.invalid/else'),
+                          new.replace(b'scan_interval: 30',b'scan_interval: 5'),
+                          new.replace(b'method: GET',b'method: GET\n  payload: read'),
+                          new.replace(b'external_reading',b'other_reading')):
+            with self.subTest(candidate=candidate),self.assertRaises(CandidateError):yaml_node_effects(old,candidate,'REST')
+        for before in (old.replace(b'      json_attributes: [temperature, humidity]\n',b''),
+                       old.replace(b'[temperature, humidity]',b'[humidity]'),old.replace(b'[temperature, humidity]',b'[temperature, temperature]'),
+                       old.replace(b'[temperature, humidity]',b'temperature'),
+                       old.replace(b'[temperature, humidity]',b'[temperature, !secret hidden]'),
+                       old+b'      json_attributes_path: $.nested\n',
+                       old.replace(b'  method: GET',b'  json_attributes_path: $.nested\n  method: GET'),
+                       old.replace(b'temperature',b'friendly_name'),old.replace(b'temperature',b'token'),old.replace(b'temperature',b'items')):
+            with self.subTest(before=before),self.assertRaises(CandidateError):
+                yaml_node_effects(before,before.replace(b'float(0)',b'float(0) * 2'),'REST')
+        with self.assertRaises(CandidateError):yaml_node_effects(old.replace(b'value_template:',b'state:'),new.replace(b'value_template:',b'state:'),'TEMPLATE')
+        self.assertEqual(path.read_bytes(),old)
+
+    def test_nested_rest_witness_policy_boundary(self):
+        from hadc_companion.adapter_policy import yaml_node_effects,effect_dependencies
+        path=self.add_rest("{{ value_json.data.home.price }}")
+        with path.open('a') as f:f.write('      json_attributes: [data, humidity]\n')
+        old=path.read_bytes()
+        new=old.replace(b'value_json.data.home.price',b"value_json['data'].home['price'] | float(0) + 1")
+        expected=[['rest:external_reading','r|data.home.price|identity|0','r|data.home.price|add|1']]
+        self.assertEqual(yaml_node_effects(old,new,'REST'),expected)
+        self.assertEqual(effect_dependencies(expected),set())
+        self.assertEqual(yaml_node_effects(new,old,'REST'),[[expected[0][0],expected[0][2],expected[0][1]]])
+        for access in (b'data.home.price.other',b'data.home.other',b'humidity.home.price',b'data.home.price[0]',
+                       b'data.home.price.other.too_deep',b'data.home.price()',b'data.home[price]',b'data.home.price | int(0)',
+                       b'data.home.price | float(0) + 0'):
+            candidate=old.replace(b'data.home.price',access)
+            with self.subTest(access=access),self.assertRaises(CandidateError):yaml_node_effects(old,candidate,'REST')
+        for access in (b'data.token.price',b'data.items.price',b'data.home.__class__',b'data.a.b.c.d.e.f.g.h',b'data[16].price',b'data[-1].price',b'data[01].price',b'data.0.price',b'data[\"0\"].price',b'data.Token.price'):
+            before=old.replace(b'data.home.price',access)
+            after=before.replace(b' }}',b' | float(0) + 1 }}')
+            with self.subTest(access=access),self.assertRaises(CandidateError):yaml_node_effects(before,after,'REST')
+        array_before=old.replace(b'data.home.price',b'data.viewer.homes[15].currentSubscription.priceInfo.current.total')
+        array_after=array_before.replace(b' }}',b' | float(0) + 1 }}')
+        self.assertEqual(yaml_node_effects(array_before,array_after,'REST'),
+            [['rest:external_reading','r|data.viewer.homes.15.currentSubscription.priceInfo.current.total|identity|0',
+              'r|data.viewer.homes.15.currentSubscription.priceInfo.current.total|add|1']])
+        for invalid in (old.replace(b'[data, humidity]',b'[humidity]'),old.replace(b'[data, humidity]',b'[data, data]'),
+                        old+b'      json_attributes_path: $.nested\n'):
+            with self.assertRaises(CandidateError):yaml_node_effects(invalid,invalid.replace(b' }}',b' | float(0) + 1 }}'),'REST')
+        self.assertEqual(path.read_bytes(),old)
 
     def test_rest_metadata_can_preserve_dynamic_payload(self):
         path=self.add_rest('{{ value_json.temperature }}')
@@ -523,6 +725,388 @@ class ScalarWriterLineageTests(unittest.TestCase):
         inline=old.replace('    value = float(state.get("sensor.x")) * 2\n    state.set("pyscript.status_demo_value", value)','    state.set("pyscript.status_demo_value", float(state.get("sensor.x")) * 2)')
         self.assertEqual(pyscript_effects(path,inline.encode(),new.encode()),pyscript_effects(path,old.encode(),new.encode()))
 
+    def test_pure_helpers_and_binary_template_signed_mixed_apply_restore(self):
+        # Real signed broker, real files and SQLite; Supervisor/archive are fixtures.
+        old_template="{{ 'Open' if is_state('binary_sensor.example', 'on') else 'Closed' }}"
+        new_template="{{ 'Active' if is_state('binary_sensor.example', 'on') else 'Idle' }}"
+        self.paths['alpha'].write_text("- sensor:\n  - name: Example\n    unique_id: alpha_measurement\n    state: "+json.dumps(old_template)+"\n")
+        template_before=self.paths['alpha'].read_bytes()
+        old_script='''def scale(reading, factor):
+    scaled = reading * factor
+    return scaled
+
+def calculate(factor):
+    reading = float(state.get("sensor.example"))
+    return scale(reading, factor)
+
+def label(yes, no):
+    return yes if state.get("binary_sensor.example") == "on" else no
+
+@time_trigger("startup")
+@state_trigger("sensor.example", "binary_sensor.example")
+def publish_values():
+    value = calculate(2)
+    alias = value
+    state.set("pyscript.status_demo_value", alias)
+    state.set("pyscript.status_demo_label", label("Open", "Closed"))
+'''
+        new_script=old_script.replace('calculate(2)','calculate(3)').replace('label("Open", "Closed")','label("Active", "Idle")')
+        script=self.add_pyscript(old_script)
+        p=self.proposal(['alpha']);p['files'][0]['edits'][0]['old_scalar_sha256']=digest(old_template.encode())
+        p['files'][0]['edits'][0]['new_template']=new_template
+        p['files']+=self.pyscript_proposal(script,new_script)['files']
+        self.backup(p,'1'*64); req={'proposal':p,'kind':'APPLY','checkpoint':'1'*64}
+        effects=[['alpha_measurement','bt|binary_sensor.example|Open|Closed','bt|binary_sensor.example|Active|Idle'],
+                 ['pyscript:status_demo:pyscript.status_demo_label','bt|binary_sensor.example|Open|Closed','bt|binary_sensor.example|Active|Idle'],
+                 ['pyscript:status_demo:pyscript.status_demo_value','s|sensor.example|multiply|2','s|sensor.example|multiply|3']]
+        self.assertEqual(self.invoke('plan',req)['effects'],effects)
+        result=self.apply(req);self.assertEqual(result['status'],'FILES_VERIFIED');self.assertFalse(result['ha_activation_verified'])
+        self.assertIn(b'Active',self.paths['alpha'].read_bytes());self.assertEqual(script.read_text(),new_script)
+        self.approved.append(self.ids['beta']);self.install('beta','2'*64);later=self.paths['beta'].read_bytes()
+        self.invoke('recovery-backup',{'request':'3'*64,'parent':result['revision'],'proposal':p,'password':self.password})
+        restore={'proposal':p,'kind':'RESTORE','checkpoint':'3'*64}
+        self.assertEqual(self.invoke('plan',restore)['effects'],[[name,after,before] for name,before,after in effects])
+        self.assertEqual(self.apply(restore)['status'],'FILES_VERIFIED')
+        self.assertEqual(self.paths['alpha'].read_bytes(),template_before);self.assertEqual(script.read_text(),old_script)
+        self.assertEqual(self.paths['beta'].read_bytes(),later)
+
+    def test_pure_helper_and_conditional_policy_rejects_unsafe_paths(self):
+        from hadc_companion.adapter_policy import pyscript_effects,expression,effect_dependencies
+        path='pyscript/status_demo.py'
+        old='''def scale(value, factor):
+    return value * factor
+
+@time_trigger("startup")
+@state_trigger("sensor.example", "binary_sensor.example")
+def publish_values():
+    state.set("pyscript.status_demo_value", scale(float(state.get("sensor.example")), 2))
+    state.set("pyscript.status_demo_label", "Open" if state.get("binary_sensor.example") == "on" else "Closed")
+'''
+        new=old.replace(')), 2)', ')), 3)').replace('"Open"','"Active"')
+        effects=pyscript_effects(path,old.encode(),new.encode())
+        self.assertEqual(effect_dependencies(effects),{'sensor.example','binary_sensor.example'})
+        self.assertEqual(expression("{{ 3 if is_state('input_boolean.example', 'off') else 4 }}",True),('bn|input_boolean.example|4|3','input_boolean.example'))
+        cases=[new.replace('return value * factor','return scale(value, factor)'),
+               new.replace('return value * factor','return value'),
+               new.replace('return value * factor','return value * factor + 2'),
+               new.replace('return value * factor','light.turn_on(entity_id="light.example")\n    return value * factor'),
+               new.replace('def scale(value, factor)','def scale(value, factor=3)'),
+               new.replace('def scale(value, factor)','def scale(value: int, factor)'),
+               new.replace('def scale(value, factor)','def scale(state, factor)'),
+               'def unused():\n    return 3\n\n'+new,
+               new.replace('return value * factor','return later(value, factor)').replace('@time_trigger','def later(value, factor):\n    return value * factor\n\n@time_trigger'),
+               new.replace('"binary_sensor.example")','"binary_sensor.other")'),
+               new.replace('== "on"','!= "on"'),
+               new.replace('else "Closed"','else task.sleep(1)'),
+               new.replace('else "Closed"','else 3'),
+               new.replace('else "Closed"','else "Active"'),
+               new.replace('"sensor.example", "binary_sensor.example"','"sensor.example"'),
+               new.replace('"Active" if state.get("binary_sensor.example") == "on" else "Closed"','"Active"')]
+        for candidate in cases:
+            with self.subTest(candidate=candidate),self.assertRaises(CandidateError):pyscript_effects(path,old.encode(),candidate.encode())
+        for value in ("{{ 1 if is_state('input_boolean.example', 'on') else 1.0 }}",
+                      "{{ 1 if is_state('sensor.example', 'on') else 2 }}",
+                      "{{ 'unknown' if is_state('input_boolean.example', 'on') else 'Closed' }}",
+                      "{{ 1 if is_state('input_boolean.example', 'on') else states('sensor.example') }}"):
+            with self.subTest(value=value),self.assertRaises(CandidateError):expression(value,True)
+        with self.assertRaises(CandidateError):expression("{{ 1 if is_state('input_boolean.example', 'on') else 2 }}")
+
+    def test_structured_binary_pyscript_signed_apply_restore(self):
+        # Ordinary broker and signature path, real files; Supervisor/archive doubles.
+        from hadc_companion.adapter_policy import pyscript_effects
+        old='''def choose(first, second):
+    if state.get("input_boolean.example") == "on":
+        result = first + 1
+        return result
+    return second
+
+@time_trigger("startup")
+@state_trigger("input_boolean.example", "binary_sensor.example")
+def publish_values():
+    state.set("pyscript.status_demo_level", choose(2, 1))
+    if state.get("binary_sensor.example") == "off":
+        label = "Closed"
+        state.set("pyscript.status_demo_label", label)
+        state.set("pyscript.status_demo_count", 3)
+    else:
+        label = "Open"
+        state.set("pyscript.status_demo_label", label)
+        state.set("pyscript.status_demo_count", 4)
+'''
+        new=old.replace('choose(2, 1)','choose(4, 2)').replace('"Closed"','"Idle"').replace('"Open"','"Active"').replace('count", 3','count", 5').replace('count", 4','count", 6')
+        script=self.add_pyscript(old)
+        p=self.pyscript_proposal(script,new)
+        expected=[['pyscript:status_demo:pyscript.status_demo_count','bn|binary_sensor.example|4|3','bn|binary_sensor.example|6|5'],
+                  ['pyscript:status_demo:pyscript.status_demo_label','bt|binary_sensor.example|Open|Closed','bt|binary_sensor.example|Active|Idle'],
+                  ['pyscript:status_demo:pyscript.status_demo_level','bn|input_boolean.example|3|1','bn|input_boolean.example|5|2']]
+        self.assertEqual(pyscript_effects('pyscript/status_demo.py',old.encode(),new.encode()),expected)
+        self.backup(p,'1'*64); req={'proposal':p,'kind':'APPLY','checkpoint':'1'*64}
+        self.assertEqual(self.invoke('plan',req)['effects'],expected)
+        result=self.apply(req);self.assertEqual(result['status'],'FILES_VERIFIED');self.assertFalse(result['ha_activation_verified'])
+        self.assertEqual(script.read_text(),new)
+        self.approved.append(self.ids['beta']);self.install('beta','2'*64);later=self.paths['beta'].read_bytes()
+        self.invoke('recovery-backup',{'request':'3'*64,'parent':result['revision'],'proposal':p,'password':self.password})
+        restore={'proposal':p,'kind':'RESTORE','checkpoint':'3'*64}
+        self.assertEqual(self.invoke('plan',restore)['effects'],[[name,after,before] for name,before,after in expected])
+        self.assertEqual(self.apply(restore)['status'],'FILES_VERIFIED')
+        self.assertEqual(script.read_text(),old);self.assertEqual(self.paths['beta'].read_bytes(),later)
+
+    def test_structured_binary_pyscript_rejects_non_equivalent_paths(self):
+        from hadc_companion.adapter_policy import pyscript_effects, pyscript_outputs
+        path='pyscript/status_demo.py'
+        old='''def choose(first, second):
+    if state.get("input_boolean.example") == "on":
+        return first
+    else:
+        return second
+
+@time_trigger("startup")
+@state_trigger("input_boolean.example", "binary_sensor.example")
+def publish_values():
+    state.set("pyscript.status_demo_level", choose(2, 1))
+    if state.get("binary_sensor.example") == "on":
+        state.set("pyscript.status_demo_label", "Open")
+        state.set("pyscript.status_demo_count", 4)
+    else:
+        state.set("pyscript.status_demo_label", "Closed")
+        state.set("pyscript.status_demo_count", 3)
+'''
+        new=old.replace('choose(2, 1)','choose(4, 1)').replace('"Open"','"Active"')
+        effects=pyscript_effects(path,old.encode(),new.encode())
+        # Explicit and implicit terminal returns have identical observable contracts.
+        implicit=new.replace('    else:\n        return second','    return second')
+        self.assertEqual(pyscript_effects(path,old.encode(),implicit.encode()),effects)
+        inline=new.replace('    if state.get("input_boolean.example") == "on":\n        return first\n    else:\n        return second','    return first if state.get("input_boolean.example") == "on" else second')
+        self.assertEqual(pyscript_effects(path,old.encode(),inline.encode()),effects)
+        cases=[new.replace('        return first','        light.turn_on(entity_id="light.example")\n        return first'),
+               new.replace('        return second','        return task.sleep(1)'),
+               new.replace('        return second','        return first'),
+               new.replace('        return first','        first = 5\n        return first'),
+               new.replace('        return first','        unused = 5\n        return first'),
+               new.replace('        return first','        if state.get("input_boolean.example") == "on":\n            return first'),
+               new.replace('    else:\n        return second','    return second\n    return first'),
+               new.replace('        state.set("pyscript.status_demo_count", 3)','        state.set("pyscript.status_demo_other", 3)'),
+               new.replace('        state.set("pyscript.status_demo_label", "Closed")\n        state.set("pyscript.status_demo_count", 3)','        state.set("pyscript.status_demo_count", 3)\n        state.set("pyscript.status_demo_label", "Closed")'),
+               new.replace('        state.set("pyscript.status_demo_count", 3)','        state.set("pyscript.status_demo_label", "Other")'),
+               new.replace('        state.set("pyscript.status_demo_label", "Closed")','        light.turn_on(entity_id="light.example")\n        state.set("pyscript.status_demo_label", "Closed")'),
+               new.replace('        state.set("pyscript.status_demo_label", "Closed")','        state.set("pyscript.status_demo_label", "UNKNOWN")'),
+               new.replace('        state.set("pyscript.status_demo_label", "Closed")','        state.set("pyscript.status_demo_label", "123")'),
+               new.replace('        state.set("pyscript.status_demo_label", "Closed")','        state.set("pyscript.status_demo_label", "Active")'),
+               new.replace('        state.set("pyscript.status_demo_count", 3)','        state.set("pyscript.status_demo_count", float(state.get("sensor.example")))'),
+               new+'    state.set("pyscript.status_demo_extra", 3)\n',
+               new.replace('    else:\n        state.set("pyscript.status_demo_label", "Closed")\n        state.set("pyscript.status_demo_count", 3)\n',''),
+               new.replace('"input_boolean.example", "binary_sensor.example"','"input_boolean.example"')]
+        for candidate in cases:
+            with self.subTest(candidate=candidate),self.assertRaises(CandidateError):pyscript_outputs(path,candidate.encode())
+        # A new valid module contract cannot replace the original dependency.
+        changed=new.replace('input_boolean.example','input_boolean.other')
+        with self.assertRaises(CandidateError):pyscript_effects(path,old.encode(),changed.encode())
+
+    def test_literal_table_pyscript_signed_apply_restore(self):
+        from hadc_companion.adapter_policy import pyscript_effects,effect_dependencies
+        old='''def scale(reading, factor):
+    return reading * factor
+
+@time_trigger("startup")
+@state_trigger("sensor.example", "input_number.example")
+def publish_values():
+    for target, source, factor in (
+        ("pyscript.status_demo_first", "sensor.example", 2),
+        ("pyscript.status_demo_second", "input_number.example", -3),
+    ):
+        state.set(target, scale(float(state.get(source)), factor))
+'''
+        new=old.replace('example", 2)', 'example", 4)').replace('example", -3)', 'example", -5)')
+        script=self.add_pyscript(old);p=self.pyscript_proposal(script,new)
+        expected=[['pyscript:status_demo:pyscript.status_demo_first','s|sensor.example|multiply|2','s|sensor.example|multiply|4'],
+                  ['pyscript:status_demo:pyscript.status_demo_second','s|input_number.example|multiply|-3','s|input_number.example|multiply|-5']]
+        self.assertEqual(pyscript_effects('pyscript/status_demo.py',old.encode(),new.encode()),expected)
+        self.assertEqual(effect_dependencies(expected),{'sensor.example','input_number.example'})
+        self.backup(p,'1'*64); req={'proposal':p,'kind':'APPLY','checkpoint':'1'*64}
+        self.assertEqual(self.invoke('plan',req)['effects'],expected)
+        result=self.apply(req);self.assertEqual(result['status'],'FILES_VERIFIED');self.assertFalse(result['ha_activation_verified'])
+        self.assertEqual(script.read_text(),new)
+        self.approved.append(self.ids['beta']);self.install('beta','2'*64);later=self.paths['beta'].read_bytes()
+        self.invoke('recovery-backup',{'request':'3'*64,'parent':result['revision'],'proposal':p,'password':self.password})
+        restore={'proposal':p,'kind':'RESTORE','checkpoint':'3'*64}
+        self.assertEqual(self.invoke('plan',restore)['effects'],[[name,after,before] for name,before,after in expected])
+        self.assertEqual(self.apply(restore)['status'],'FILES_VERIFIED')
+        self.assertEqual(script.read_text(),old);self.assertEqual(self.paths['beta'].read_bytes(),later)
+
+    def test_pyscript_structured_signed_apply_restore(self):
+        from hadc_companion.adapter_policy import pyscript_effects,effect_dependencies
+        old='''@time_trigger("startup")
+def publish_values():
+    state.set("pyscript.status_demo", "Ready", new_attributes={"entries": [{"title": "Morning", "count": 2, "done": False, "note": None}], "total": 1})
+'''
+        new=old.replace('"Morning"','"Evening"').replace('"count": 2','"count": 3').replace('False','True')
+        script=self.add_pyscript(old);p=self.pyscript_proposal(script,new)
+        rows=pyscript_effects('pyscript/status_demo.py',old.encode(),new.encode())
+        self.assertEqual(len(rows),1);self.assertEqual(rows[0][0],'pyscript:status_demo:pyscript.status_demo')
+        self.assertEqual(json.loads(rows[0][1][2:]),{"state":"t|Ready","attributes":{"entries":[{"title":"Morning","count":2,"done":False,"note":None}],"total":1}})
+        self.assertEqual(json.loads(rows[0][2][2:])["attributes"]["entries"][0]["title"],"Evening")
+        self.assertEqual(effect_dependencies(rows),set())
+        self.backup(p,'1'*64); req={'proposal':p,'kind':'APPLY','checkpoint':'1'*64}
+        self.assertEqual(self.invoke('plan',req)['effects'],rows)
+        result=self.apply(req);self.assertEqual(result['status'],'FILES_VERIFIED');self.assertFalse(result['ha_activation_verified'])
+        self.assertEqual(script.read_text(),new)
+        self.approved.append(self.ids['beta']);self.install('beta','2'*64);later=self.paths['beta'].read_bytes()
+        self.invoke('recovery-backup',{'request':'3'*64,'parent':result['revision'],'proposal':p,'password':self.password})
+        restore={'proposal':p,'kind':'RESTORE','checkpoint':'3'*64}
+        self.assertEqual(self.invoke('plan',restore)['effects'],[[name,after,before] for name,before,after in rows])
+        self.assertEqual(self.apply(restore)['status'],'FILES_VERIFIED')
+        self.assertEqual(script.read_text(),old);self.assertEqual(self.paths['beta'].read_bytes(),later)
+
+    def test_pyscript_structured_admission_boundary(self):
+        from hadc_companion.adapter_policy import pyscript_effects,pyscript_outputs
+        path='pyscript/status_demo.py'
+        before='@time_trigger("startup")\ndef publish():\n    state.set("pyscript.status_demo", "Ready", new_attributes={"entries": [{"title": "Morning", "count": 2}], "total": 1})\n'
+        after=before.replace('Morning','Evening')
+        for candidate in (after.replace('new_attributes=','attributes='),after.replace('"total": 1','"other": 1'),
+                          after.replace('"title": "Evening"','"title": "Evening", "title": "Duplicate"'),
+                          after.replace('"count": 2','"token": 2'),after.replace('"count": 2','"count": 2.5'),
+                          after.replace('"count": 2','"count": 1000000'),after.replace('"count": 2','"count": state.get("sensor.example")'),
+                          after.replace('"count": 2','"count": [x for x in range(2)]'),
+                          after.replace('"count": 2','"count": '+str(list(range(17)))),
+                          after.replace('"count": 2','"count": '+('['*7)+'0'+(']'*7)),
+                          after.replace('"Evening"','"https://example.invalid"'),after.replace('"Evening"','"'+'x'*121+'"'),
+                          after.replace('"Ready"','float(state.get("sensor.example"))'),
+                          after.replace(', new_attributes={"entries": [{"title": "Evening", "count": 2}], "total": 1}',''),
+                          after.replace('"total": 1','"entity_picture": 1')):
+            with self.subTest(candidate=candidate),self.assertRaises(CandidateError):pyscript_effects(path,before.encode(),candidate.encode())
+        with self.assertRaises(CandidateError):
+            pyscript_outputs(path,after.split('    ')[1].encode())
+        reordered=before.replace('{"title": "Morning", "count": 2}','{"count": 2, "title": "Morning"}')
+        with self.assertRaises(CandidateError):pyscript_effects(path,before.encode(),reordered.encode())
+        changed=after.replace('[{"title": "Evening", "count": 2}]','[]').replace('"total": 1','"total": -1')
+        self.assertEqual(json.loads(pyscript_effects(path,before.encode(),changed.encode())[0][2][2:])["attributes"],{"entries":[],"total":-1})
+        swedish=after.replace('Evening','Kväll')
+        self.assertEqual(json.loads(pyscript_effects(path,before.encode(),swedish.encode())[0][2][2:])["attributes"]["entries"][0]["title"],"Kväll")
+
+    def test_pyscript_attribute_signed_apply_restore(self):
+        from hadc_companion.adapter_policy import pyscript_effects,effect_dependencies
+        old='''def scale(reading, factor):
+    return reading * factor
+
+@time_trigger("startup")
+@state_trigger("sensor.example.data", "input_number.example.level")
+def publish_values():
+    reading = float(state.get("sensor.example.data")["homes"][10]["total"])
+    state.set("pyscript.status_demo_first", scale(reading, 2))
+    state.set("pyscript.status_demo_second", float(state.get("input_number.example.level")) + 1)
+'''
+        new=old.replace('scale(reading, 2)','scale(reading, 4)').replace('level")) + 1','level")) + 3')
+        script=self.add_pyscript(old);p=self.pyscript_proposal(script,new)
+        expected=[['pyscript:status_demo:pyscript.status_demo_first','a|sensor.example|data.homes.10.total|multiply|2','a|sensor.example|data.homes.10.total|multiply|4'],
+                  ['pyscript:status_demo:pyscript.status_demo_second','a|input_number.example|level|add|1','a|input_number.example|level|add|3']]
+        self.assertEqual(pyscript_effects('pyscript/status_demo.py',old.encode(),new.encode()),expected)
+        self.assertEqual(effect_dependencies(expected),{'sensor.example','input_number.example'})
+        self.backup(p,'1'*64); req={'proposal':p,'kind':'APPLY','checkpoint':'1'*64}
+        self.assertEqual(self.invoke('plan',req)['effects'],expected)
+        result=self.apply(req);self.assertEqual(result['status'],'FILES_VERIFIED');self.assertFalse(result['ha_activation_verified'])
+        self.assertEqual(script.read_text(),new)
+        self.approved.append(self.ids['beta']);self.install('beta','2'*64);later=self.paths['beta'].read_bytes()
+        self.invoke('recovery-backup',{'request':'3'*64,'parent':result['revision'],'proposal':p,'password':self.password})
+        restore={'proposal':p,'kind':'RESTORE','checkpoint':'3'*64}
+        self.assertEqual(self.invoke('plan',restore)['effects'],[[name,after,before] for name,before,after in expected])
+        self.assertEqual(self.apply(restore)['status'],'FILES_VERIFIED')
+        self.assertEqual(script.read_text(),old);self.assertEqual(self.paths['beta'].read_bytes(),later)
+
+    def test_pyscript_attribute_admission_boundary(self):
+        from hadc_companion.adapter_policy import pyscript_effects,pyscript_outputs
+        path='pyscript/status_demo.py'
+        old='''@time_trigger("startup")
+@state_trigger("sensor.example.data")
+def publish_values():
+    state.set("pyscript.status_demo_value", float(state.get("sensor.example.data")["itemsList"][0]["price"]) * 2)
+'''
+        new=old.replace('* 2','* 3')
+        for index in range(16):
+            previous=old.replace('[0]',f'[{index}]');candidate=new.replace('[0]',f'[{index}]')
+            self.assertEqual(pyscript_effects(path,previous.encode(),candidate.encode())[0][1],f'a|sensor.example|data.itemsList.{index}.price|multiply|2')
+        for candidate in (new.replace('[0]','[1]'),new.replace('[0]','[-1]'),new.replace('[0]','[16]'),new.replace('[0]','[True]'),
+                          new.replace('[0]','[index]'),new.replace('[0]','[0:1]'),new.replace('[0]','[0x0]'),
+                          new.replace('["price"]','["other"]'),new.replace('["price"]','["token"]'),
+                          new.replace('["price"]','["keys"]'),new.replace('["price"]','["price"][0][0][0][0][0]'),
+                          new.replace('sensor.example.data','sensor.example.other'),new.replace('sensor.example.data','sensor.example'),
+                          new.replace('@state_trigger("sensor.example.data")','@state_trigger("sensor.example")'),
+                          new.replace(' * 3',' * 3 + 1'),new.replace('state.get','state.getattr'),
+                          new.replace('float(state.get("sensor.example.data")["itemsList"][0]["price"])','float(state.get("sensor.example"))')):
+            with self.subTest(candidate=candidate),self.assertRaises(CandidateError):pyscript_effects(path,old.encode(),candidate.encode())
+        with self.assertRaises(CandidateError):
+            pyscript_outputs(path,b'state.set("pyscript.status_demo_value", float(state.get("sensor.example.data")))')
+
+    def test_literal_table_pyscript_admission_and_rejections(self):
+        from hadc_companion.adapter_policy import pyscript_effects,pyscript_outputs
+        path='pyscript/status_demo.py'
+        old='''@time_trigger("startup")
+def publish_values():
+    for target, value in [("pyscript.status_demo_label", "Ready"), ("pyscript.status_demo_other", "Idle")]:
+        state.set(target, value)
+'''
+        new=old.replace('"Ready"','"Active"').replace('"Idle"','"Done"')
+        self.assertEqual(pyscript_effects(path,old.encode(),new.encode()),[
+            ['pyscript:status_demo:pyscript.status_demo_label','t|Ready','t|Active'],
+            ['pyscript:status_demo:pyscript.status_demo_other','t|Idle','t|Done']])
+        numeric=old.replace('"Ready"','2').replace('"Idle"','-3')
+        self.assertEqual(pyscript_outputs(path,numeric.encode())[1]['pyscript.status_demo_other'],('n|-3',None))
+        # Exactly equivalent explicitly spelled-out publications qualify too.
+        expanded='''@time_trigger("startup")
+def publish_values():
+    state.set("pyscript.status_demo_label", "Active")
+    state.set("pyscript.status_demo_other", "Done")
+'''
+        self.assertEqual(pyscript_effects(path,old.encode(),expanded.encode()),pyscript_effects(path,old.encode(),new.encode()))
+        cases=[new.replace('[("pyscript.status_demo_label", "Active"), ("pyscript.status_demo_other", "Done")]','get_rows()'),
+               new.replace('[("pyscript.status_demo_label", "Active"), ("pyscript.status_demo_other", "Done")]','[]'),
+               new.replace('"Done"','task.sleep(1)'),new.replace('"Done"','True'),
+               new.replace('target, value','target, target'),new.replace('target, value','state, value'),
+               new.replace('state.set(target, value)','light.turn_on(target, value)'),
+               new.replace('state.set(target, value)','state.set(target, "Fixed")'),
+               new.replace('state.set(target, value)','state.set(target, value)\n        task.sleep(1)'),
+               new+'    else:\n        state.set("pyscript.status_demo_other", "Other")\n',
+               new+'    state.set("pyscript.status_demo_extra", "Other")\n',
+               new.replace('pyscript.status_demo_other','pyscript.status_demo_label'),
+               new.replace('pyscript.status_demo_other','pyscript.other'),
+               new.replace('    for','    value = "Before"\n    for'),
+               new.replace('("pyscript.status_demo_other", "Done")','("pyscript.status_demo_other", "Done", 1)'),
+               new.replace('[("pyscript.status_demo_label", "Active"), ("pyscript.status_demo_other", "Done")]','['+', '.join(f'("pyscript.status_demo_{i}", "Done")' for i in range(17))+']')]
+        for candidate in cases:
+            with self.subTest(candidate=candidate),self.assertRaises(CandidateError):pyscript_outputs(path,candidate.encode())
+        for candidate in (new.replace('pyscript.status_demo_other','pyscript.status_demo_extra'),
+                          new.replace('("pyscript.status_demo_label", "Active"), ("pyscript.status_demo_other", "Done")','("pyscript.status_demo_other", "Done"), ("pyscript.status_demo_label", "Active")')):
+            with self.subTest(candidate=candidate),self.assertRaises(CandidateError):pyscript_effects(path,old.encode(),candidate.encode())
+
+    def test_template_update_duplicate_package_identity_denied(self):
+        (self.root/'configuration.yaml').write_text('template: !include_dir_merge_list hadc-managed/\nhomeassistant:\n  packages: !include_dir_named packages/\n')
+        (self.root/'packages').mkdir()
+        (self.root/'packages/example.yaml').write_text("template:\n  - sensor:\n      - name: Duplicate\n        unique_id: alpha_measurement\n        state: '{{ 2 }}'\n")
+        p=self.proposal(['alpha']);self.backup(p,'1'*64)
+        with self.assertRaisesRegex(CandidateError,'SCOPE_RUNTIME_IDENTITY_UNCONFIRMED'):
+            self.invoke('plan',{'proposal':p,'kind':'APPLY','checkpoint':'1'*64})
+        self.assertEqual(self.paths['alpha'].read_bytes(),self.originals['alpha'])
+
+    def test_binary_template_create_and_inverse_presence(self):
+        p=self.create_proposal();op=p['files'][0];path=self.root/op['relative_path'];self.approved.append(op['source_id_sha256'])
+        op['source_text']="- sensor:\n  - name: Example\n    unique_id: new_display_measurement\n    state: "+json.dumps("{{ 3 if is_state('input_boolean.example', 'on') else 4 }}")+"\n"
+        self.backup(p,'1'*64); req={'proposal':p,'kind':'APPLY','checkpoint':'1'*64}
+        self.assertEqual(self.invoke('plan',req)['effects'],[['new_display_measurement','absent','bn|input_boolean.example|3|4']])
+        result=self.apply(req);self.assertEqual(result['status'],'FILES_VERIFIED');self.assertEqual(path.read_text(),op['source_text'])
+        self.invoke('recovery-backup',{'request':'2'*64,'parent':result['revision'],'proposal':p,'password':self.password})
+        restore={'proposal':p,'kind':'RESTORE','checkpoint':'2'*64}
+        self.assertEqual(self.invoke('plan',restore)['effects'],[['new_display_measurement','bn|input_boolean.example|3|4','absent']])
+        self.assertEqual(self.apply(restore)['status'],'FILES_VERIFIED');self.assertFalse(path.exists())
+
+    def test_rest_duplicate_package_identity_denied(self):
+        path=self.add_rest();old=path.read_bytes()
+        with (self.root/'configuration.yaml').open('a') as f:f.write('homeassistant:\n  packages: !include_dir_named packages/\n')
+        (self.root/'packages').mkdir()
+        (self.root/'packages/example.yaml').write_text('sensor:\n  - platform: rest\n    unique_id: external_reading\n    resource: https://example.invalid/duplicate\n')
+        p=self.rest_proposal(path,[0,'sensor',0,'value_template'],'{{ 3 }}');self.backup(p,'1'*64)
+        with self.assertRaisesRegex(CandidateError,'SCOPE_RUNTIME_IDENTITY_UNCONFIRMED'):
+            self.invoke('plan',{'proposal':p,'kind':'APPLY','checkpoint':'1'*64})
+        self.assertEqual(path.read_bytes(),old)
+
     def test_pyscript_cross_file_output_reference_denied(self):
         path=self.add_pyscript();old=path.read_bytes()
         (path.parent/'other.py').write_text('state.set("pyscript.status_demo_value", 9)\n')
@@ -542,6 +1126,121 @@ class ScalarWriterLineageTests(unittest.TestCase):
         self.invoke('recovery-backup',{'request':'2'*64,'parent':r['revision'],'proposal':p,'password':self.password})
         self.assertEqual(self.apply({'proposal':p,'kind':'RESTORE','checkpoint':'2'*64})['status'],'FILES_VERIFIED')
         self.assertEqual([x.read_bytes() for x in (self.paths['alpha'],rest,script)],originals)
+
+    def test_inline_package_template_and_rest_apply_restore_preserves_later_group(self):
+        from hadc_companion.adapter_policy import assess
+        rest=self.add_rest(); rest_before=rest.read_bytes()
+        (self.root/'configuration.yaml').write_text(
+            'template: !include hadc-managed/beta.yaml\n'
+            'homeassistant:\n  packages:\n    example:\n'
+            '      template: !include hadc-managed/alpha.yaml\n'
+            '      rest: !include rest.yaml\n')
+        p=self.proposal(['alpha']);p['files']+=self.rest_proposal(rest,[0,'sensor',0,'value_template'],'{{ 3 }}')['files']
+        self.approved.append(self.ids['beta'])
+        review=assess(self.root,p,self.target,self.approved,[],allow_extended=True)
+        self.assertTrue(review['in_local_scope']);self.assertFalse(review['write_authorized'])
+        self.backup(p,'1'*64); req={'proposal':p,'kind':'APPLY','checkpoint':'1'*64}
+        self.assertEqual(self.invoke('plan',req)['effects'],[['alpha_measurement','n|2','n|3'],['rest:external_reading','n|2','n|3']])
+        result=self.apply(req);self.assertEqual(result['status'],'FILES_VERIFIED')
+        self.assertIn(b'{{ 3 }}',rest.read_bytes());self.assertIn(b'{{ 3 }}',self.paths['alpha'].read_bytes())
+        self.install('beta','2'*64);later=self.paths['beta'].read_bytes()
+        self.invoke('recovery-backup',{'request':'3'*64,'parent':result['revision'],'proposal':p,'password':self.password})
+        self.assertEqual(self.apply({'proposal':p,'kind':'RESTORE','checkpoint':'3'*64})['status'],'FILES_VERIFIED')
+        self.assertEqual(rest.read_bytes(),rest_before);self.assertEqual(self.paths['alpha'].read_bytes(),self.originals['alpha'])
+        self.assertEqual(self.paths['beta'].read_bytes(),later)
+        self.assertTrue(self.invoke('history',{})['revisions'][0]['head_sources_match'])
+
+    def test_inline_package_merge_list_owner_and_nested_impostor(self):
+        from hadc_companion.adapter_policy import assess
+        root=self.root/'configuration.yaml'
+        root.write_text('homeassistant:\n  packages:\n    example:\n      template: !include_dir_merge_list hadc-managed/\n')
+        p=self.proposal(['alpha'])
+        self.assertTrue(assess(self.root,p,self.target,self.approved,[],allow_extended=True)['in_local_scope'])
+        # CREATE still requires the dedicated top-level merge-list owner.
+        with self.assertRaisesRegex(CandidateError,'SCOPE_INCLUDE_OWNER_UNPROVEN'):
+            prepare(self.root,self.create_proposal(),self.target)
+        root.write_text('homeassistant:\n  packages:\n    example:\n      arbitrary:\n        template: !include_dir_merge_list hadc-managed/\n')
+        p=self.proposal(['alpha'])
+        with self.assertRaisesRegex(CandidateError,'SCOPE_INCLUDE_OWNER_UNPROVEN'):
+            assess(self.root,p,self.target,self.approved,[],allow_extended=True)
+        self.assertEqual(self.paths['alpha'].read_bytes(),self.originals['alpha'])
+
+    def test_labelled_other_yaml_duplicate_template_identity_denied_before_review_and_plan(self):
+        from hadc_companion.adapter_policy import assess
+        with (self.root/'configuration.yaml').open('a') as f:f.write('template additional: !include second.yaml\n')
+        (self.root/'second.yaml').write_text("- sensor:\n  - unique_id: alpha_measurement\n    state: '{{ 2 }}'\n")
+        self.assertEqual(next(row for row in discover(self.root)['files'] if row['path']=='second.yaml')['scopes'],['OTHER'])
+        p=self.proposal(['alpha'])
+        with self.assertRaisesRegex(CandidateError,'SCOPE_RUNTIME_IDENTITY_UNCONFIRMED'):
+            assess(self.root,p,self.target,allow_extended=True)
+        self.backup(p,'1'*64)
+        with self.assertRaisesRegex(CandidateError,'SCOPE_RUNTIME_IDENTITY_UNCONFIRMED'):
+            self.invoke('plan',{'proposal':p,'kind':'APPLY','checkpoint':'1'*64})
+        self.assertEqual(self.paths['alpha'].read_bytes(),self.originals['alpha'])
+
+    def test_labelled_other_yaml_duplicate_rest_and_create_identity_denied(self):
+        from hadc_companion.adapter_policy import assess
+        rest=self.add_rest();before=rest.read_bytes()
+        with (self.root/'configuration.yaml').open('a') as f:f.write('sensor additional: !include second.yaml\n')
+        (self.root/'second.yaml').write_text('- platform: rest\n  unique_id: external_reading\n  resource: https://example.invalid/duplicate\n')
+        p=self.rest_proposal(rest,[0,'sensor',0,'value_template'],'{{ 3 }}')
+        with self.assertRaisesRegex(CandidateError,'SCOPE_RUNTIME_IDENTITY_UNCONFIRMED'):
+            assess(self.root,p,self.target,allow_extended=True)
+        self.backup(p,'1'*64)
+        with self.assertRaisesRegex(CandidateError,'SCOPE_RUNTIME_IDENTITY_UNCONFIRMED'):
+            self.invoke('plan',{'proposal':p,'kind':'APPLY','checkpoint':'1'*64})
+        (self.root/'second.yaml').write_text('- platform: template\n  unique_id: new_display_measurement\n')
+        p=self.create_proposal();self.approved.append(p['files'][0]['source_id_sha256'])
+        with self.assertRaisesRegex(CandidateError,'SCOPE_RUNTIME_IDENTITY_UNCONFIRMED'):
+            assess(self.root,p,self.target,allow_extended=True)
+        self.assertFalse((self.root/p['files'][0]['relative_path']).exists())
+        self.assertEqual(rest.read_bytes(),before)
+
+    def test_identity_read_requires_exact_graph_and_selected_bytes(self):
+        from hadc_companion.adapter_policy import verify_runtime_sources
+        graph=graph_sha256(discover(self.root))
+        file=(self.ids['alpha'],'hadc-managed/alpha.yaml','TEMPLATE',self.originals['alpha'],self.originals['alpha'].replace(b'{{ 2 }}',b'{{ 3 }}'))
+        effects=[['alpha_measurement','n|2','n|3']]
+        verify_runtime_sources(self.root,[file],effects,expected_graph=graph)
+        with self.assertRaisesRegex(CandidateError,'SCOPE_GRAPH_CHANGED'):
+            verify_runtime_sources(self.root,[file],effects,expected_graph='0'*64)
+        with self.assertRaisesRegex(CandidateError,'SCOPE_GRAPH_CHANGED'):
+            verify_runtime_sources(self.root,[file[:3]+(file[3]+b'# different\n',file[4])],effects,expected_graph=graph)
+
+    def test_identity_read_opaque_uid_denied_without_secret_resolution(self):
+        from hadc_companion.adapter_policy import assess
+        with (self.root/'configuration.yaml').open('a') as f:f.write('sensor additional: !include second.yaml\n')
+        (self.root/'second.yaml').write_text('- platform: rest\n  unique_id: !secret example_uid\n')
+        (self.root/'secrets.yaml').write_text('example_uid: alpha_measurement\n')
+        p=self.proposal(['alpha'])
+        with self.assertRaisesRegex(CandidateError,'SCOPE_RUNTIME_IDENTITY_UNCONFIRMED'):
+            assess(self.root,p,self.target,allow_extended=True)
+        self.assertNotIn('secrets.yaml',{f['path'] for f in discover(self.root)['files']})
+
+    def test_identity_read_empty_and_unrelated_acyclic_alias_not_edit_scope(self):
+        from hadc_companion.adapter_policy import assess
+        with (self.root/'configuration.yaml').open('a') as f:f.write('sensor additional: !include second.yaml\nscript: !include empty.yaml\n')
+        (self.root/'empty.yaml').write_text('# no entries\n')
+        other=self.root/'second.yaml';other.write_text('- &sample\n  unique_id: unrelated_measurement\n- *sample\n')
+        p=self.proposal(['alpha'])
+        self.assertTrue(assess(self.root,p,self.target,self.approved,[],allow_extended=True)['in_local_scope'])
+        other.write_bytes(other.read_bytes().replace(b'unrelated_measurement',b'alpha_measurement'))
+        p=self.proposal(['alpha'])
+        with self.assertRaisesRegex(CandidateError,'SCOPE_RUNTIME_IDENTITY_UNCONFIRMED'):
+            assess(self.root,p,self.target,allow_extended=True)
+
+    def test_identity_read_unselected_bytes_bound_to_graph_even_if_final_graph_same(self):
+        from hadc_companion.adapter_policy import verify_runtime_sources
+        graph=graph_sha256(discover(self.root))
+        row=(self.ids['alpha'],'hadc-managed/alpha.yaml','TEMPLATE',self.originals['alpha'],self.originals['alpha'].replace(b'{{ 2 }}',b'{{ 3 }}'))
+        effects=[['alpha_measurement','n|2','n|3']]
+        from hadc_companion.source_graph_review import read_file as actual_read
+        def changed(fd,path):
+            raw=actual_read(fd,path)
+            return raw+b'# changed read\n' if path=='hadc-managed/beta.yaml' else raw
+        with patch('hadc_companion.adapter_policy.read_file',changed),self.assertRaisesRegex(CandidateError,'SCOPE_GRAPH_CHANGED'):
+            verify_runtime_sources(self.root,[row],effects,expected_graph=graph)
+        self.assertEqual(graph_sha256(discover(self.root)),graph)
 
     def test_extended_adapters_require_separate_local_opt_in_and_revocation(self):
         from hadc_companion.isolated_broker import scope

@@ -34,7 +34,7 @@ def operate(root,data,target,key,mount,action,call,trusted,backups,approved,exte
         files=[(op["source_id_sha256"],c.binding.relative_path,c.binding.scope,
                 _read(config,c.binding),c.candidate_bytes) for op,c in zip(proposal["files"],bundle.candidates,strict=True)]
         effects=runtime_effects(files,proposal)
-        verify_runtime_sources(config,files,effects)
+        verify_runtime_sources(config,files,effects,expected_graph=bundle.graph_sha256)
         dependencies=effect_dependencies(effects)
         return scoped_materializer(config,proposal,target,approved(),dependencies,allow_extended=extended_initial)
     def approval_snapshot():
@@ -96,9 +96,9 @@ def operate(root,data,target,key,mount,action,call,trusted,backups,approved,exte
     if action=="recovery-backup":
         need(exact(call,("request","parent","proposal","password")) and hash_ok(call["parent"]) and bool(entries)
              and (any(row[0]==call["parent"] for row in entries) if scoped else entries[0][0]==call["parent"]),"REVISION_RECOVERY_PARENT_MISMATCH")
-        _,rows,_=engine.restore_sources(call["parent"],call["proposal"])
+        graph,rows,_=engine.restore_sources(call["parent"],call["proposal"])
         enrolled(rows)
-        verify_runtime_sources(root,rows,runtime_effects(rows,call["proposal"]))
+        verify_runtime_sources(root,rows,runtime_effects(rows,call["proposal"]),expected_graph=graph)
         return engine.restore_checkpoint(call["request"],call["parent"],call["proposal"],call["password"],backups,current)
     fields={"proposal","kind","checkpoint"}
     need(action in ("plan","execute") and exact(call,fields if action=="plan" else fields|{"wire","review","consent"}),"REVISION_ARGUMENT_INVALID")
@@ -118,7 +118,9 @@ def operate(root,data,target,key,mount,action,call,trusted,backups,approved,exte
             installed={source:after for source,_,after in prior["files"]}
             need(originals==installed,"SCOPE_UPDATE_SOURCE_SET_CHANGED")
     effects=runtime_effects(files,proposal)
-    verify_runtime_sources(root,files,effects)
+    need(scoped or not any(row[0].startswith("rest:") and "absent" in row[1:3] for row in effects),
+         "CREATE_REQUIRES_SCOPED_EXTENDED_ADAPTER")
+    verify_runtime_sources(root,files,effects,expected_graph=plan["graph"])
     context=digest(canonical([owner,plan["source_scope"],digest(canonical(effects))] if scoped else [owner,digest(canonical(effects))]))
     plan["context"]=context
     if action=="plan":

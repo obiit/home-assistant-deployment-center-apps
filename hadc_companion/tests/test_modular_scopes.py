@@ -57,15 +57,16 @@ class ModularScopeTests(unittest.TestCase):
     def test_new_template_requires_exact_external_dependency_and_local_scope(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            fname = "forecast_unrelated.yaml"
+            fname = "template.yaml"
             entity = "input_number.new_local_rate"
             (root / "configuration.yaml").write_text("template: !include " + fname + "\n")
             source = root / fname
-            source.write_text('- sensor:\n  - unique_id: new_curve\n    state: "{{ 2 }}"\n')
+            old_value = "{{ states('" + entity + "') | float(0) * 2 }}"
+            source.write_text('- sensor:\n  - unique_id: new_curve\n    state: "' + old_value + '"\n')
             original = source.read_bytes()
             identity = digest(("TEMPLATE\n" + fname).encode())
             edit = {"operation":"REPLACE_SCALAR", "node_path":[0,"sensor",0,"state"],
-                    "old_scalar_sha256":digest(b"{{ 2 }}"), "new_template":"{{ states('" + entity + "') | float(0) * 3 }}"}
+                    "old_scalar_sha256":digest(old_value.encode()), "new_template":"{{ states('" + entity + "') | float(0) * 3 }}"}
             target = "e" * 64
             proposal = {"schema":"hadc.file-change-proposal.v1","target_sha256":target,
                         "source_graph_sha256":graph_sha256(discover(root)),

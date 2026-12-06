@@ -1,4 +1,4 @@
-# Drift och utgivning av Companion 0.5.7
+# Drift och utgivning av Companion 0.5.8
 
 ## Uppgradering
 
