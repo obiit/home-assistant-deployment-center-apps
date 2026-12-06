@@ -163,4 +163,13 @@ def materialize(root,binding,edits):
     need(len(data)<=MAX_FILE and data!=original,'YAML_NODE_CANDIDATE_LIMIT')
     need({p:_shape(n) for p,n in _nodes(candidate).items()}==expected,'YAML_NODE_UNEXPECTED_SEMANTIC_DIFF')
     need(_read(root,binding)==original,'SOURCE_HASH_CHANGED')
-    return Candidate(binding,data,len(edits),POLICY)
+    policy=POLICY
+    if binding.scope=="REST" and len(edits)==1:
+        from .adapter_policy import rest_append_effects,rest_append_request_policy
+        try:
+            append=rest_append_effects(original,data)
+            if append is not None and append[1][0][1]=="absent" and tuple(edits[0]["node_path"])==append[0]:
+                policy=rest_append_request_policy(nodes,(append[0][0],))
+        except CandidateError:
+            pass # Still a generic candidate; the scoped adapter independently refuses it.
+    return Candidate(binding,data,len(edits),policy)

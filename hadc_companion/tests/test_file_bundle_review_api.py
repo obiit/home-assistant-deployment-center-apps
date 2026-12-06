@@ -129,6 +129,223 @@ class FileBundleApiTests(unittest.TestCase):
         self.assertEqual(self.post(packet,path='/api/v1/target-file-adapter-review')[0],409)
         self.assertEqual(self.source.read_bytes(),self.original)
 
+    def _direct_proposal(self, filename='template.yaml', value='{{ 1 }}', extra=''):
+        self.source.write_text('template: !include '+filename+'\n'+extra)
+        path=self.config/filename
+        path.write_text('- sensor:\n  - unique_id: sample\n    state: "{{ 0 }}"\n')
+        graph=collect(self.config,include_content=True)
+        row=next(row for row in graph['sources'] if row['relative_path']==filename)
+        p=copy.deepcopy(self.proposal);p['source_graph_sha256']=graph['source_graph_sha256']
+        p['files'][0].update(source_id_sha256=row['source_id_sha256'],original_sha256=row['original_sha256'])
+        p['files'][0]['edits'][0].update(node_path=[0,'sensor',0,'state'],new_template=value)
+        return p,path
+
+    def test_adapter_review_reports_same_path_and_dependency_boundaries_as_broker(self):
+        path='/api/v1/target-file-adapter-review'
+        for name,value,expected in (
+                ('template.yaml','{{ 1 }}','SCOPED_STRUCTURE_OBSERVED'),
+                ('unconfined.yaml','{{ 1 }}','REVISION_OS_SCOPE_UNAVAILABLE'),
+                ('template.yaml',"{{ states('sensor.example') | float(0) }}",'SCOPE_DEPENDENCY_CHANGED')):
+            with self.subTest(expected=expected):
+                p,source=self._direct_proposal(name,value);before=source.read_bytes()
+                status,reply=self.post({**self.ticket(),'proposal':p},path=path)
+                self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],expected)
+                self.assertFalse(reply['policy']['write_authorized'] or reply['candidate']['write_authorized'])
+                self.assertEqual(source.read_bytes(),before)
+
+    def test_literal_table_pyscript_review_opt_in_and_policy_boundary(self):
+        directory=self.config/'pyscript';directory.mkdir()
+        source=directory/'status_demo.py'
+        original='''@time_trigger("startup")
+@state_trigger("sensor.example")
+def publish_values():
+    for target, source, factor in [("pyscript.status_demo_value", "sensor.example", 2)]:
+        state.set(target, float(state.get(source)) * factor)
+'''
+        source.write_text(original)
+        graph=collect(self.config,include_content=True)
+        row=next(row for row in graph['sources'] if row['relative_path']=='pyscript/status_demo.py')
+        proposal={'schema':'hadc.file-change-proposal.v1','target_sha256':'a'*64,
+            'source_graph_sha256':graph['source_graph_sha256'],'files':[{
+                'operation':'REPLACE_PYSCRIPT','source_id_sha256':row['source_id_sha256'],
+                'original_sha256':row['original_sha256'],'source_text':original.replace('example", 2)','example", 3)')}]}
+        path='/api/v1/target-file-adapter-review'
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPE_EXTENDED_ADAPTERS_NOT_ENABLED')
+        (self.ctx.data_root/'options.json').write_text(json.dumps({'enable_extended_file_adapters':True}))
+        request={**self.ticket(),'proposal':proposal}
+        status,reply=self.post(request,path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPED_STRUCTURE_OBSERVED')
+        self.assertEqual(reply['policy']['dependencies'],['sensor.example'])
+        self.assertFalse(reply['candidate']['write_authorized'] or reply['policy']['write_authorized'])
+        self.assertEqual(self.post(request,path=path)[0],409)
+        proposal['files'][0]['source_text']=original.replace('[("pyscript.status_demo_value", "sensor.example", 2)]','get_rows()')
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPE_EDIT_UNQUALIFIED')
+        self.assertEqual(reply['policy']['dependencies'],[])
+        self.assertFalse(reply['candidate']['write_authorized'] or reply['policy']['write_authorized'])
+        self.assertEqual(source.read_text(),original)
+
+    def test_pyscript_structured_review_opt_in_and_policy_boundary(self):
+        directory=self.config/'pyscript';directory.mkdir()
+        source=directory/'status_demo.py'
+        original='@time_trigger("startup")\ndef publish():\n    state.set("pyscript.status_demo", "Ready", new_attributes={"entries": [{"count": 1}]})\n'
+        source.write_text(original)
+        graph=collect(self.config,include_content=True)
+        row=next(row for row in graph['sources'] if row['relative_path']=='pyscript/status_demo.py')
+        proposal={'schema':'hadc.file-change-proposal.v1','target_sha256':'a'*64,
+            'source_graph_sha256':graph['source_graph_sha256'],'files':[{
+                'operation':'REPLACE_PYSCRIPT','source_id_sha256':row['source_id_sha256'],
+                'original_sha256':row['original_sha256'],'source_text':original.replace('"count": 1','"count": 2')}]}
+        path='/api/v1/target-file-adapter-review'
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPE_EXTENDED_ADAPTERS_NOT_ENABLED')
+        (self.ctx.data_root/'options.json').write_text(json.dumps({'enable_extended_file_adapters':True}))
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPED_STRUCTURE_OBSERVED')
+        self.assertEqual(reply['policy']['dependencies'],[])
+        self.assertFalse(reply['candidate']['write_authorized'] or reply['policy']['write_authorized'])
+        proposal['files'][0]['source_text']=original.replace('"entries"','"other"')
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPE_EDIT_UNQUALIFIED')
+        self.assertFalse(reply['candidate']['write_authorized'] or reply['policy']['write_authorized'])
+        self.assertEqual(source.read_text(),original)
+
+    def test_pyscript_attribute_review_opt_in_and_policy_boundary(self):
+        directory=self.config/'pyscript';directory.mkdir()
+        source=directory/'status_demo.py'
+        original='''@time_trigger("startup")
+@state_trigger("sensor.example.data")
+def publish_values():
+    state.set("pyscript.status_demo_value", float(state.get("sensor.example.data")["valuesList"][10]) * 2)
+'''
+        source.write_text(original)
+        graph=collect(self.config,include_content=True)
+        row=next(row for row in graph['sources'] if row['relative_path']=='pyscript/status_demo.py')
+        proposal={'schema':'hadc.file-change-proposal.v1','target_sha256':'a'*64,
+            'source_graph_sha256':graph['source_graph_sha256'],'files':[{
+                'operation':'REPLACE_PYSCRIPT','source_id_sha256':row['source_id_sha256'],
+                'original_sha256':row['original_sha256'],'source_text':original.replace('* 2','* 3')}]}
+        path='/api/v1/target-file-adapter-review'
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPE_EXTENDED_ADAPTERS_NOT_ENABLED')
+        (self.ctx.data_root/'options.json').write_text(json.dumps({'enable_extended_file_adapters':True}))
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPED_STRUCTURE_OBSERVED')
+        self.assertEqual(reply['policy']['dependencies'],['sensor.example'])
+        self.assertFalse(reply['candidate']['write_authorized'] or reply['policy']['write_authorized'])
+        proposal['files'][0]['source_text']=original.replace('[10]','[11]').replace('* 2','* 3')
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPE_EDIT_UNQUALIFIED')
+        self.assertFalse(reply['candidate']['write_authorized'] or reply['policy']['write_authorized'])
+        self.assertEqual(source.read_text(),original)
+
+    def test_rest_append_review_opt_in_and_presence_boundary(self):
+        self._rest_append_review(False)
+
+    def test_graphql_append_review_opt_in_and_presence_boundary(self):
+        self._rest_append_review(True)
+
+    def _rest_append_review(self,graphql):
+        from hadc_companion.file_candidate_review import _nodes
+        from hadc_companion.yaml_node_review import raw_span
+        source=self.config/'rest.yaml'
+        self.source.write_text(self.source.read_text()+'rest: !include rest.yaml\n')
+        old={'name':'Reading','unique_id':'external_reading','value_template':'{{ value_json.temperature }}','json_attributes':['temperature']}
+        new={'name':'New','unique_id':'new_reading','value_template':'{{ value_json.temperature | float(0) * 2 }}','json_attributes':['temperature']}
+        source.write_text('- resource: https://example.invalid/data\n  method: GET\n  sensor: '+json.dumps([old])+'\n')
+        if graphql:
+            request=json.dumps({'query':'{ temperature }'})
+            source.write_text(source.read_text().replace('method: GET','method: POST\n  headers:\n    Content-Type: application/json\n  payload: '+json.dumps(request)))
+        original=source.read_bytes();graph=collect(self.config,include_content=True)
+        row=next(row for row in graph['sources'] if row['relative_path']=='rest.yaml')
+        raw=raw_span(source.read_text(),_nodes(source.read_text())[(0,'sensor')])
+        proposal={'schema':'hadc.file-change-proposal.v1','target_sha256':'a'*64,
+            'source_graph_sha256':graph['source_graph_sha256'],'files':[{
+                'operation':'REPLACE_YAML_NODES','source_id_sha256':row['source_id_sha256'],
+                'original_sha256':row['original_sha256'],'edits':[{'operation':'REPLACE_NODE','node_path':[0,'sensor'],
+                    'original_fragment_sha256':digest(raw.encode()),'replacement_json':json.dumps([old,new])}]}]}
+        path='/api/v1/target-file-adapter-review'
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPE_EXTENDED_ADAPTERS_NOT_ENABLED')
+        (self.ctx.data_root/'options.json').write_text(json.dumps({'enable_extended_file_adapters':True}))
+        request={**self.ticket(),'proposal':proposal};status,reply=self.post(request,path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPED_STRUCTURE_OBSERVED')
+        self.assertEqual(reply['candidate']['files'][0]['policy_status'],'EXPLICIT_REST_GRAPHQL_SENSOR_APPEND_V1' if graphql else 'EXPLICIT_REST_SENSOR_APPEND_V1')
+        self.assertFalse(reply['candidate']['write_authorized'] or reply['policy']['write_authorized'])
+        self.assertEqual(self.post(request,path=path)[0],409)
+        proposal['files'][0]['edits'][0]['replacement_json']=json.dumps([new,old])
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPE_EDIT_UNQUALIFIED')
+        self.assertEqual(source.read_bytes(),original)
+
+    def test_rest_response_review_opt_in_and_witness_boundary(self):
+        source=self.config/'rest.yaml'
+        self.source.write_text(self.source.read_text()+'rest: !include rest.yaml\n')
+        value="{{ value_json['temperature'] | float(0) }}"
+        source.write_text('- resource: https://example.invalid/data\n  sensor:\n  - unique_id: external_reading\n    value_template: '+json.dumps(value)+'\n    json_attributes: [temperature, humidity]\n')
+        original=source.read_bytes()
+        graph=collect(self.config,include_content=True)
+        row=next(row for row in graph['sources'] if row['relative_path']=='rest.yaml')
+        proposal={'schema':'hadc.file-change-proposal.v1','target_sha256':'a'*64,
+            'source_graph_sha256':graph['source_graph_sha256'],'files':[{
+                'operation':'EDIT_TEMPLATE_SCALARS','source_id_sha256':row['source_id_sha256'],
+                'original_sha256':row['original_sha256'],'edits':[{'operation':'REPLACE_SCALAR',
+                    'node_path':[0,'sensor',0,'value_template'],'old_scalar_sha256':digest(value.encode()),
+                    'new_template':value.replace('float(0)','float(0) * 2')}]}]}
+        path='/api/v1/target-file-adapter-review'
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPE_EXTENDED_ADAPTERS_NOT_ENABLED')
+        (self.ctx.data_root/'options.json').write_text(json.dumps({'enable_extended_file_adapters':True}))
+        request={**self.ticket(),'proposal':proposal}
+        status,reply=self.post(request,path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPED_STRUCTURE_OBSERVED')
+        self.assertFalse(reply['candidate']['write_authorized'] or reply['policy']['write_authorized'])
+        self.assertEqual(reply['policy']['dependencies'],[]);self.assertEqual(self.post(request,path=path)[0],409)
+        proposal['files'][0]['edits'][0]['new_template']=value.replace("['temperature']","['humidity']")
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPE_EDIT_UNQUALIFIED')
+        self.assertFalse(reply['candidate']['write_authorized'] or reply['policy']['write_authorized'])
+        self.assertEqual(source.read_bytes(),original)
+
+    def test_nested_rest_review_opt_in_and_witness_boundary(self):
+        source=self.config/'rest.yaml'
+        self.source.write_text(self.source.read_text()+'rest: !include rest.yaml\n')
+        value="{{ value_json['data'].viewer.homes[0].currentSubscription['priceInfo'].current.total | float(0) }}"
+        source.write_text('- resource: https://example.invalid/data\n  sensor:\n  - unique_id: external_reading\n    value_template: '+json.dumps(value)+'\n    json_attributes: [data, humidity]\n')
+        original=source.read_bytes()
+        graph=collect(self.config,include_content=True)
+        row=next(row for row in graph['sources'] if row['relative_path']=='rest.yaml')
+        proposal={'schema':'hadc.file-change-proposal.v1','target_sha256':'a'*64,
+            'source_graph_sha256':graph['source_graph_sha256'],'files':[{
+                'operation':'EDIT_TEMPLATE_SCALARS','source_id_sha256':row['source_id_sha256'],
+                'original_sha256':row['original_sha256'],'edits':[{'operation':'REPLACE_SCALAR',
+                    'node_path':[0,'sensor',0,'value_template'],'old_scalar_sha256':digest(value.encode()),
+                    'new_template':value.replace('float(0)','float(0) * 2')}]}]}
+        path='/api/v1/target-file-adapter-review'
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPE_EXTENDED_ADAPTERS_NOT_ENABLED')
+        (self.ctx.data_root/'options.json').write_text(json.dumps({'enable_extended_file_adapters':True}))
+        request={**self.ticket(),'proposal':proposal}
+        status,reply=self.post(request,path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPED_STRUCTURE_OBSERVED')
+        self.assertFalse(reply['candidate']['write_authorized'] or reply['policy']['write_authorized'])
+        self.assertEqual(reply['policy']['dependencies'],[]);self.assertEqual(self.post(request,path=path)[0],409)
+        proposal['files'][0]['edits'][0]['new_template']=value.replace("[0]","[1]")
+        status,reply=self.post({**self.ticket(),'proposal':proposal},path=path)
+        self.assertEqual(status,200,reply);self.assertEqual(reply['policy']['code'],'SCOPE_EDIT_UNQUALIFIED')
+        self.assertFalse(reply['candidate']['write_authorized'] or reply['policy']['write_authorized'])
+        self.assertEqual(source.read_bytes(),original)
+
+    def test_adapter_review_duplicate_identity_is_candidate_only(self):
+        (self.config/'extra.yaml').write_text('- sensor:\n  - unique_id: sample\n    state: "{{ 0 }}"\n')
+        p,source=self._direct_proposal(extra='template additional: !include extra.yaml\n');before=source.read_bytes()
+        status,reply=self.post({**self.ticket(),'proposal':p},path='/api/v1/target-file-adapter-review')
+        self.assertEqual(status,200,reply)
+        self.assertEqual(reply['policy']['code'],'SCOPE_RUNTIME_IDENTITY_UNCONFIRMED')
+        self.assertFalse(reply['policy']['write_authorized'] or reply['candidate']['write_authorized'])
+        self.assertEqual(source.read_bytes(),before)
+
     def test_unknown_operations_and_routes_fail_closed(self):
         from unittest.mock import patch
         proposal=copy.deepcopy(self.proposal)

@@ -13,6 +13,7 @@ import time
 OLD_IMAGES = (
     ("0.2.0", "ghcr.io/obiit/hadc-companion@sha256:f45af368d197b09ae4c5479fd37b22c9548e63711524bfbbe881d418b574c22e"),
     ("0.5.6", "ghcr.io/obiit/hadc-companion@sha256:c01161411593763d5735a6bc9056b35c2b05ff6439afcc3c65a08a06a5fbaa1e"),
+    ("0.5.7", "ghcr.io/obiit/hadc-companion@sha256:fc3c39460ee43f5668fd3956efd387354e9687607c37ac76d1d0c77170379614"),
 )
 PORT = 18093
 NAME = 'hadc-ci-upgrade'

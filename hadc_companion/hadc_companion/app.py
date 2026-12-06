@@ -495,7 +495,9 @@ class CompanionRequestHandler(BaseHTTPRequestHandler):
                         code = 'SCOPED_STRUCTURE_OBSERVED'
                     except CandidateError as error:
                         if str(error) not in {'SCOPE_EXECUTABLE_OR_ADAPTER_UNQUALIFIED','SCOPE_INCLUDE_OWNER_UNPROVEN',
-                            'SCOPE_EDIT_UNQUALIFIED','SCOPE_TEMPLATE_EXPRESSION_UNQUALIFIED','SCOPE_GRAPH_INCOMPLETE','SCOPE_EXTENDED_ADAPTERS_NOT_ENABLED'}:
+                            'SCOPE_EDIT_UNQUALIFIED','SCOPE_TEMPLATE_EXPRESSION_UNQUALIFIED','SCOPE_GRAPH_INCOMPLETE','SCOPE_EXTENDED_ADAPTERS_NOT_ENABLED',
+                            'SCOPE_DEPENDENCY_CHANGED','SCOPE_RUNTIME_IDENTITY_UNCONFIRMED','SCOPE_RUNTIME_NOT_UNIQUE',
+                            'SCOPE_INCLUDE_LIST_REQUIRED','REVISION_OS_SCOPE_UNAVAILABLE'}:
                             raise
                         code, deps = str(error), []
                     receipt = {'candidate':receipt, 'policy':{'code':code, 'dependencies':deps, 'write_authorized':False}}

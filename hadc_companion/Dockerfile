@@ -1,6 +1,6 @@
 FROM ghcr.io/home-assistant/base-python:3.14-alpine3.24-2026.08.0
 
-ARG BUILD_VERSION=0.5.7
+ARG BUILD_VERSION=0.5.8
 ARG BUILD_ARCH=amd64
 
 COPY requirements.txt /tmp/hadc-requirements.txt

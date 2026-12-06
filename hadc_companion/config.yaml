@@ -1,5 +1,5 @@
 name: HADC Companion
-version: "0.5.7"
+version: "0.5.8"
 slug: hadc_companion
 description: >-
   Inventory, verified backups and locally enrolled file revisions for Home Assistant Deployment Center.

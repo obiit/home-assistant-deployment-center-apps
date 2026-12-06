@@ -12,10 +12,10 @@ class AppContractTests(unittest.TestCase):
         config = (app_root / "config.yaml").read_text(encoding="utf-8")
         apparmor = (app_root / "apparmor.txt").read_text(encoding="utf-8")
 
-        self.assertEqual("0.5.7", APP_VERSION)
+        self.assertEqual("0.5.8", APP_VERSION)
         self.assertEqual(1, PROTOCOL_VERSION)
         self.assertEqual(1, DATA_SCHEMA_VERSION)
-        self.assertIn('version: "0.5.7"', config)
+        self.assertIn('version: "0.5.8"', config)
         self.assertIn("read_only: false", config)
         reader=apparmor.split("profile reader flags=",1)[1].split("profile broker flags=",1)[0]
         self.assertNotIn("change_profile ->",reader)
